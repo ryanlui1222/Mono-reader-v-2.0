@@ -713,10 +713,100 @@ def update_health(client, name, status, message):
         error_msg=excluded.error_msg''', [name, status, now, message[:1500]])
 
 
+def _polity_get(url, **kwargs):
+    for attempt in range(3):
+        try:
+            r = requests.get(url, timeout=(10, 40), **kwargs)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            r.raise_for_status()
+            return r
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+POLITY_MONTHS = {name: i for i, name in enumerate('January February March April May June July August September October November December'.split(), 1)}
+POLITY_API = 'https://polity-books-backend.prod.politybooks.wiley.host/wp-json'
+
+def _polity_text(value):
+    return BeautifulSoup(str(value or ''), 'html.parser').get_text(' ', strip=True)
+
+
+def polity_candidates(data):
+    """Only New Books, not homepage highlights, news, or new paperback editions."""
+    if not isinstance(data, dict) or not isinstance(data.get('new_books'), list):
+        raise ValueError('Polity: New Books schema changed')
+    result = []
+    for book in data['new_books']:
+        if not isinstance(book, dict):
+            raise ValueError('Polity: invalid book card')
+        isbn = str(book.get('isbn', ''))
+        slug = book.get('book_slug', '')
+        if (not re.fullmatch(r'97[89]\d{10}', isbn)
+                or sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(isbn)) % 10
+                or not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9-]+', slug)
+                or not slug.endswith('--' + isbn) or not _polity_text(book.get('title'))):
+            raise ValueError('Polity: book title, slug or ISBN failed validation')
+        result.append(book)
+    return result
+
+
+def polity_record(card, payload):
+    book = payload.get('book_detail') if isinstance(payload, dict) else None
+    if not isinstance(book, dict) or book.get('book_slug') != card['book_slug']:
+        raise ValueError('Polity: detail does not match requested book')
+    formats = payload.get('available_formats', {})
+    if not isinstance(formats, dict) or card['isbn'] not in {
+            str(fmt.get('isbn', '')) for fmt in formats.values() if isinstance(fmt, dict)}:
+        raise ValueError('Polity: detail ISBN does not match requested book')
+    title = _polity_text(book.get('title'))
+    if not title:
+        raise ValueError('Polity: detail title missing')
+    subtitle = _polity_text(book.get('subtitle'))
+    if subtitle and subtitle.casefold() not in title.casefold():
+        title += ': ' + subtitle
+    authors = book.get('author_details') or card.get('author_details') or []
+    raw_date = _polity_text(book.get('publishdate_default'))
+    match = re.fullmatch(r'([A-Za-z]+)\s+(\d{4})', raw_date)
+    if match and match[1] in POLITY_MONTHS:
+        published = f'{int(match[2]):04d}-{POLITY_MONTHS[match[1]]:02d}'
+    else:
+        published = raw_date  # Retain original when no exact month can be identified.
+    image = book.get('img_path') or card.get('img_path') or ''
+    if image and not image.startswith(('https://', 'http://')):
+        raise ValueError('Polity: unexpected image URL')
+    return {'type': 'Book', 'title': title,
+            'author': ', '.join(_polity_text(a.get('author')) for a in authors if isinstance(a, dict)),
+            'publisher_journal': 'Polity', 'identifier': card['isbn'],
+            'issue_volume': '', 'publish_date': published,
+            'abstract': _polity_text(book.get('description')), 'image': image,
+            'link': 'https://www.politybooks.com/bookdetail?book_slug=' + card['book_slug'],
+            'category': '學術專著', 'is_manual': 0}
+
+
+def crawl_polity(countries=('GB', 'US')):
+    candidates = {}
+    for country in countries:
+        if country not in ('GB', 'US'):
+            raise ValueError('Polity: supported regions are GB and US')
+        data = _polity_get(f'{POLITY_API}/home/v1/home-content/{country}').json()
+        for card in polity_candidates(data):
+            candidates.setdefault(card['isbn'], (country, card))
+    records = []
+    # Bounded sequential requests: no browser or new dependency required.
+    for country, card in candidates.values():
+        data = _polity_get(f"{POLITY_API}/book/v1/bookdetail/{country}/{card['book_slug']}").json()
+        records.append(polity_record(card, data))
+        time.sleep(.2)
+    return records
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Monoreader books and journal issue tracker')
     parser.add_argument('--dry-run', action='store_true', help='Fetch without connecting to Turso')
     parser.add_argument('--journals-only', action='store_true')
+    parser.add_argument('--publisher', action='append', default=[], choices=['MIT Press', 'Duke University Press', '東京大学出版会', 'Verso Books', 'Urbanomic', '青土社', 'Polity'], help='Only selected publishers; repeatable')
     parser.add_argument('--journal', action='append', default=[], help='ISSN or exact name; repeatable')
     parser.add_argument('--since', default=f'{datetime.now(timezone.utc).year - 3}-01-01')
     parser.add_argument('--issues', type=int, default=3)
@@ -724,6 +814,8 @@ def main(argv=None):
     parser.add_argument('--no-online-first', action='store_true')
     parser.add_argument('--report', default='scholar-crawl-report.json')
     args = parser.parse_args(argv)
+    if args.publisher and (args.journals_only or args.journal):
+        parser.error('--publisher cannot be combined with journal filters')
     datetime.strptime(args.since, '%Y-%m-%d')
     if args.issues < 1 or args.max_pages < 1:
         parser.error('--issues and --max-pages must be positive')
@@ -749,8 +841,11 @@ def main(argv=None):
             ('Duke University Press', lambda: fetch_from_crossref('73', 'Duke University Press')),
             ('東京大学出版会', crawl_utp), ('Verso Books', crawl_verso),
             ('Urbanomic', crawl_urbanomic_forthcoming), ('青土社', crawl_seidosha),
+            ('Polity', crawl_polity),
         ])
-    for issn, name in JOURNALS:
+    if args.publisher:
+        sources = [(name, fetch) for name, fetch in sources if name in args.publisher]
+    for issn, name in ([] if args.publisher else JOURNALS):
         if args.journal and issn not in args.journal and name not in args.journal:
             continue
         if name == 'Frontiers of Literary Studies in China':

@@ -9,7 +9,9 @@ import json
 import requests
 import os
 import libsql_client
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import time
+from urllib.parse import urljoin, urlsplit, urldefrag
 
 # ==========================================
 # 全局網路引擎 & 基礎設定
@@ -786,6 +788,8 @@ def cultural_enrich(items):
     def enrich(item):
         try:
             soup = cultural_soup(item['Link'])
+            if item['Source'].startswith('Bullet Points Monthly (Issue '):
+                return enrich_bullet_item(item, str(soup))
             item['Published'] = cultural_meta(soup, 'article:published_time') or item['Published']
             item['Image'] = cultural_meta(soup, 'og:image') or item['Image']
             desc = cultural_meta(soup, 'og:description') or cultural_meta(soup, 'description')
@@ -833,6 +837,133 @@ def cultural_feed(url, source, recent_days=None):
                       'Published': raw_date, 'Summary': format_summary(summary.get_text(' ', strip=True), entry.get('author', '')),
                       'Image': image_url})
     return SourceArticles(items)
+
+
+def _bullet_get(url, **kwargs):
+    for attempt in range(3):
+        try:
+            r = requests.get(url, timeout=(10, 40), **kwargs)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            r.raise_for_status()
+            return r
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
+BULLET_ARCHIVE = 'https://bulletpointsmonthly.com/archive/'
+BULLET_MONTHS = {name: i for i, name in enumerate('January February March April May June July August September October November December'.split(), 1)}
+BULLET_HK = timezone(timedelta(hours=8))
+
+def bullet_url(href):
+    url = urldefrag(urljoin(BULLET_ARCHIVE, href))[0]
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or parts.hostname != 'bulletpointsmonthly.com'
+            or parts.username or parts.password or parts.port not in (None, 443)):
+        raise ValueError('Bullet Points: unexpected article/issue host')
+    return url.rstrip('/') + '/'
+
+
+def parse_bullet_archive(html):
+    """Use the archive's issue month, which can differ from article publication."""
+    soup = BeautifulSoup(html, 'html.parser')
+    cards = soup.select('.backIssue')
+    if not cards:
+        raise ValueError('Bullet Points: archive issue structure not recognized')
+    issues = []
+    seen_issues = set()
+    for card in cards:
+        header = card.select_one('a[href*="/issue/"]')
+        if not header:
+            raise ValueError('Bullet Points: issue heading missing; refusing partial archive')
+        label = header.get_text(' ', strip=True)
+        match = re.fullmatch(r'([A-Za-z]+)\s+(\d{4})\s*[—–-]\s*(.+)', label)
+        if not match or match[1] not in BULLET_MONTHS:
+            raise ValueError('Bullet Points: unrecognized issue date: ' + label)
+        month = f'{int(match[2]):04d}-{BULLET_MONTHS[match[1]]:02d}'
+        issue_url = bullet_url(header['href'])
+        if issue_url in seen_issues:
+            raise ValueError('Bullet Points: repeated issue URL')
+        seen_issues.add(issue_url)
+        source = f'Bullet Points Monthly (Issue {month} — {match[3].strip()})'
+        items = []
+        seen = set()
+        for a in card.select('a[href]'):
+            if a is header:
+                continue
+            href = a['href']
+            path = urlsplit(urljoin(BULLET_ARCHIVE, href)).path
+            date = re.match(r'^/(\d{4})/(\d{2})/(\d{2})/[^/]+/?$', path)
+            if not date:
+                # No hyperlink for Coming Soon: never save it as an article.
+                if href.startswith('#') or not a.get_text(strip=True):
+                    continue
+                raise ValueError('Bullet Points: unrecognized article URL: ' + href)
+            link = bullet_url(href)
+            if link in seen:
+                continue
+            seen.add(link)
+            text = a.get_text(' ', strip=True)
+            title, sep, author = text.rpartition(' by ')
+            if not sep:
+                title, author = text, ''
+            if not title:
+                raise ValueError('Bullet Points: empty article title')
+            published = '-'.join(date.groups())
+            datetime.strptime(published, '%Y-%m-%d')
+            items.append({'Source': source, 'Title': title, 'Link': link,
+                          'Published': published, 'Summary': f'著者：{author}' if author else '',
+                          'Image': ''})
+        issues.append({'month': month, 'title': match[3].strip(), 'url': issue_url, 'items': items})
+    return sorted(issues, key=lambda issue: (issue['month'], issue['url']), reverse=True)
+
+
+def bullet_records(issues, now=None, history=False):
+    if now is None:
+        now = datetime.now(BULLET_HK)
+    elif now.tzinfo is None:
+        raise ValueError('Bullet Points: now must include timezone')
+    month = now.astimezone(BULLET_HK).strftime('%Y-%m')
+    selected = issues if history else [issue for issue in issues if issue['month'] == month]
+    records = {}
+    # Newest issue wins when the same canonical article is listed in several issues.
+    # articles.Link is unique: never invent fragment URLs to bypass that constraint.
+    for issue in sorted(selected, key=lambda issue: issue['month'], reverse=True):
+        for item in issue['items']:
+            records.setdefault(item['Link'], dict(item))
+    return list(records.values())
+
+
+def fetch_bullet_current(now=None):
+    return bullet_records(parse_bullet_archive(_bullet_get(BULLET_ARCHIVE).content), now=now)
+
+
+def enrich_bullet_item(item, html):
+    """Bullet Points has a site-wide description, not article Open Graph data."""
+    soup = BeautifulSoup(html, 'html.parser')
+    body = soup.select_one('.articleBody')
+    if body is None:
+        raise ValueError('Bullet Points: article body not recognized')
+    image = body.select_one('.heroArea .imageContent img[src]')
+    if image:
+        item['Image'] = urljoin(item['Link'], image['src'])
+    paragraphs = [p.get_text(' ', strip=True) for p in body.select('.articleFullText p')]
+    paragraphs = [p for p in paragraphs if p and not p.startswith('This article discusses')]
+    if paragraphs:
+        excerpt = ' '.join(paragraphs)[:600]
+        item['Summary'] = (item.get('Summary', '') + '\n\n' + excerpt).strip()
+    return item
+
+def fetch_cha():
+    return cultural_enrich(cultural_feed("https://chajournal.com/feed/", "Cha"))
+
+
+def fetch_bulletpoints():
+    # An empty, validated current-month selection is normal, not a broken source.
+    return cultural_enrich(fetch_bullet_current())
 
 
 def fetch_publicbooks():
@@ -1071,6 +1202,8 @@ def main():
             futures_map[future] = name
         
         custom_scrapers = [
+            (fetch_cha, "Cha"),
+            (fetch_bulletpoints, "Bullet Points Monthly"),
             (fetch_macc, "MACC"),
             (fetch_solrad, "SOLRAD"),
             (fetch_hbh, "生環境構築史"),

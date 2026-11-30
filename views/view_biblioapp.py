@@ -39,7 +39,7 @@ def render_page():
             active_filter = "總覽 (依日期遞減)"
             
             if db_type == "Book":
-                active_filter = st.selectbox("選擇出版社：", ["總覽 (依日期遞減)", "手動加入", "MIT Press", "Duke University Press", "青土社", "Urbanomic", "東京大学出版会", "Verso Books"], on_change=reset_biblio_page)
+                active_filter = st.selectbox("選擇出版社：", ["總覽 (依日期遞減)", "手動加入", "MIT Press", "Duke University Press", "青土社", "Urbanomic", "東京大学出版会", "Verso Books", "Polity"], on_change=reset_biblio_page)
             else:
                 st.subheader("選擇訂閱來源")
                 journal_options = [

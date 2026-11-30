@@ -43,7 +43,7 @@ def render_page():
         selected_source = "全部來源總覽"
         if view_mode == "🗄️ 分類存檔":
             st.subheader("選擇訂閱來源")
-            FOLDER_KEYWORDS = ["The Point", "e-flux", "The Funambulist", "421 News", "TripleAmpersand", "Metode", "FRIEZE"]
+            FOLDER_KEYWORDS = ["The Point", "e-flux", "The Funambulist", "421 News", "TripleAmpersand", "Metode", "FRIEZE", "Bullet Points Monthly"]
             main_options = []
             for src_key in sorted(core_utils.SOURCE_URLS.keys()):
                 if any(k in src_key for k in FOLDER_KEYWORDS):
@@ -58,6 +58,8 @@ def render_page():
                 res = core_utils.db.execute("SELECT DISTINCT Source FROM articles WHERE Source LIKE ?", [f"%{base_name}%"])
                 raw_sources = [row[0] for row in res.rows]
                 def extract_issue_number(source_str):
+                    month = re.search(r'Issue (\d{4})-(\d{2})', source_str)
+                    if month: return int(month[1]) * 100 + int(month[2])
                     match = re.search(r'\d+', source_str)
                     return int(match.group()) if match else 0
                 all_sub_sources = sorted(raw_sources, key=extract_issue_number, reverse=True)

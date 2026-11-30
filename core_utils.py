@@ -13,6 +13,8 @@ from PIL import Image
 import io
 
 SOURCE_URLS = {
+    "Cha": "https://chajournal.com/",
+    "Bullet Points Monthly": "https://bulletpointsmonthly.com/archive/",
     "Aeon 思想誌": "https://aeon.co/", "New Yorker, Books and Culture": "https://www.newyorker.com/culture",
     "421 News (EN)": "https://www.421.news/en", "421 News (ZH)": "https://www.421.news/zh",
     "聯經思想空間": "https://www.linking.vision/", "上海书评": "https://www.thepaper.cn/list_25444",
