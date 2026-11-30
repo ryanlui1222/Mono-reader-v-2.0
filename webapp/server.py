@@ -397,7 +397,7 @@ def conditions(module, tab, sub, folder, q):
     return where,args
 
 
-JOURNAL_ROOTS = ('e-flux Journal', 'The Funambulist', 'The Point', '421 News', 'TripleAmpersand', 'Metode', 'FRIEZE')
+JOURNAL_ROOTS = ('e-flux Journal', 'The Funambulist', 'The Point', '421 News', 'TripleAmpersand', 'Metode', 'FRIEZE', 'Bullet Points Monthly')
 
 
 def source_group(source):
@@ -411,6 +411,9 @@ def source_group(source):
 def issue_order(source, added=''):
     root, _ = source_group(source)
     suffix = source[len(root):]
+    month = re.search(r'Issue\s+(\d{4})-(\d{2})', suffix, re.I)
+    if month:
+        return (1, int(month[1]) * 100 + int(month[2]), added or '', source)
     match = re.search(r'(?:Issue|No\.?|#)\s*#?\s*(\d+)', suffix, re.I) or re.search(r'\((\d+)\)', suffix)
     # Numeric issue ordering: 110 > 10 > 2, independent of ingestion date.
     return (1 if match else 0, int(match.group(1)) if match else 0, added or '', source)
@@ -423,6 +426,7 @@ PUBLISHERS = {
  'Duke University Press':['Duke University Press','Duke','Duke University Press (DUP)'],
  'Verso':['Verso','Verso Books'],
  'MIT Press':['MIT Press','The MIT Press'],
+ 'Polity':['Polity','Polity Press'],
 }
 
 def source_expr():
