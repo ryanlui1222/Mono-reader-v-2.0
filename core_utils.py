@@ -118,6 +118,27 @@ def update_book_status(item_ids, new_status):
 # ==========================================
 # 📥 資料庫讀取區 
 # ==========================================
+@st.cache_data(ttl=60)
+def has_read_history():
+    return any(str(row[1]).lower() == 'read_at' for row in db.execute("PRAGMA table_info(articles)").rows)
+
+
+def mark_article_read(link, read):
+    try:
+        if not has_read_history():
+            st.error("請先完成 articles.read_at 資料庫更新。")
+            return False
+        if read:
+            db.execute("UPDATE articles SET read_at = COALESCE(NULLIF(trim(read_at),''),?) WHERE Link = ?", [datetime.utcnow().isoformat(timespec='seconds')+'+00:00', link])
+        else:
+            db.execute("UPDATE articles SET read_at = NULL WHERE Link = ?", [link])
+        st.cache_data.clear()
+        return True
+    except Exception as e:
+        st.error(f"已讀狀態未確認儲存：{e}")
+        return False
+
+
 @st.cache_data(ttl=600)
 def fetch_data(view_mode, source_filter="全部來源總覽", search_query=""):
     sql, args = "SELECT * FROM articles WHERE 1=1", []
@@ -130,7 +151,11 @@ def fetch_data(view_mode, source_filter="全部來源總覽", search_query=""):
         if view_mode in ["✨ 全部來源總覽", "✍️ 最新評論", "⚡ 文化快訊"]: sql += " AND SortDate >= ?"; args.append((datetime.utcnow() - timedelta(hours=24)).isoformat())
         elif view_mode == "🗄️ 分類存檔" and source_filter != "全部來源總覽": sql += " AND Source = ?"; args.append(source_filter)
         elif view_mode == "🔖 我的收藏庫": sql += " AND is_bookmarked = 1"
-    sql += " ORDER BY SortDate DESC LIMIT 500"
+    if view_mode == "✅ 已讀歷史":
+        if not has_read_history(): return pd.DataFrame()
+        sql += " AND NULLIF(trim(read_at),'') IS NOT NULL ORDER BY read_at DESC"
+    else:
+        sql += " ORDER BY SortDate DESC LIMIT 500"
     
     df = query_to_df(sql, args)
     if not df.empty:

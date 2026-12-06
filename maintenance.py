@@ -27,8 +27,10 @@ def clean_up_old_articles():
         
         print("🔍 正在掃描超過 90 天且未被收藏的快訊文章...")
         
-        # 抓出所有超過 90 天 且 未被手動收藏 的文章
-        res = db.execute("SELECT Link, Source FROM articles WHERE is_bookmarked = 0 AND SortDate < ?", [ninety_days_ago])
+        columns = {str(row[1]).lower() for row in db.execute("PRAGMA table_info(articles)").rows}
+        unread = " AND NULLIF(trim(read_at),'') IS NULL" if 'read_at' in columns else ''
+        # Only unread, unbookmarked old news may be removed.
+        res = db.execute("SELECT Link, Source FROM articles WHERE is_bookmarked = 0 AND SortDate < ?" + unread, [ninety_days_ago])
         
         # 🌟 邏輯反轉：只要 Source 名稱「包含」在清理名單內，就列入刪除清單
         links_to_delete = [
@@ -47,8 +49,8 @@ def clean_up_old_articles():
             for i in range(0, len(links_to_delete), chunk_size):
                 chunk = links_to_delete[i:i + chunk_size]
                 placeholders = ','.join(['?'] * len(chunk))
-                sql = f"DELETE FROM articles WHERE Link IN ({placeholders})"
-                db.execute(sql, chunk)
+                sql = f"DELETE FROM articles WHERE Link IN ({placeholders}) AND is_bookmarked = 0 AND SortDate < ?" + unread
+                db.execute(sql, chunk + [ninety_days_ago])
                 
             print("✅ 大掃除完成，成功釋放 Turso 資料庫空間！(高價值文章已獲保留)")
         else:

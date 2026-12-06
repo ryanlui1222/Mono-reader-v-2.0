@@ -7,6 +7,15 @@ from views import ui_components
 def reset_mono_page(): st.session_state.mono_page = 1
 def reset_mono_res_page(): st.session_state.mono_res_page = 1
 
+def render_read_action(row):
+    if 'read_at' not in row.index: return
+    value = row.get('read_at')
+    is_read = pd.notna(value) and bool(str(value).strip())
+    if st.button("✓ 已讀 · 取消" if is_read else "標記已讀", key="read_article_"+str(row['Link'])):
+        if core_utils.mark_article_read(str(row['Link']), not is_read): st.rerun()
+    if is_read: st.caption(f"標記已讀時間：{value}")
+
+
 def render_page():
     if 'mono_page' not in st.session_state: st.session_state.mono_page = 1
     
@@ -17,7 +26,7 @@ def render_page():
         st.markdown("---")
         
         # 🌟 搜尋中心置於最底
-        view_mode = st.radio("瀏覽模式", ["✨ 全部來源總覽", "✍️ 最新評論", "⚡ 文化快訊", "🗄️ 分類存檔", "🔖 我的收藏庫", "⏳ 未來典藏", "🔍 搜尋中心"], on_change=reset_mono_page)
+        view_mode = st.radio("瀏覽模式", ["✨ 全部來源總覽", "✍️ 最新評論", "⚡ 文化快訊", "🗄️ 分類存檔", "🔖 我的收藏庫", "✅ 已讀歷史", "⏳ 未來典藏", "🔍 搜尋中心"], on_change=reset_mono_page)
         st.markdown("---")
 
         with st.expander("📥 手動匯入外部文章", expanded=False):
@@ -89,6 +98,7 @@ def render_page():
                 for _, row in df_art.iterrows():
                     location = "我的收藏庫" if row.get('is_bookmarked') == 1 else "存檔"
                     st.markdown(f"- **[{row.get('Title', '未命名')}]({row.get('Link', '#')})** ｜ 🏷️ {row.get('Source', '未知')} ｜ 📍 位於：`{location}`")
+                    render_read_action(row)
                 st.write("")
                 
             # 搜尋未來典藏
@@ -159,6 +169,12 @@ def render_page():
             st.caption("聚合每日高頻更新的即時藝文消息。")
         elif view_mode == "🔖 我的收藏庫":
             st.subheader("🔖 我的收藏庫")
+        elif view_mode == "✅ 已讀歷史":
+            st.subheader("✅ 已讀歷史")
+            st.caption("由你手動標記，按標記時間由新到舊排列；不改變來源與收藏。")
+            if not core_utils.has_read_history():
+                st.info("請先完成 articles.read_at 資料庫更新。")
+                return
         else:
             if selected_source != "全部來源總覽":
                 st.subheader(f"🗄️ {selected_source} 存檔")
@@ -171,7 +187,8 @@ def render_page():
 
         # 🌟 傳入局域搜尋
         df = core_utils.fetch_data(view_mode, selected_source, search_query=mono_local_search)
-        df = ui_components.apply_smart_sort(df, table_name="articles", context_key=view_mode)
+        if view_mode != "✅ 已讀歷史":
+            df = ui_components.apply_smart_sort(df, table_name="articles", context_key=view_mode)
 
         if is_edit_mode:
             if df.empty: st.info("目前無資料可供編輯。")
@@ -194,6 +211,7 @@ def render_page():
                         
                         with col_btn:
                             ui_components.render_smart_popover(row, table_name="articles")
+                        render_read_action(row)
                     
                     if row['Image'] and str(row['Image']).startswith('http'):
                         img_html = f'<img src="{row["Image"]}" style="width:100%; max-width:800px; border-radius:8px; display:block; margin-bottom:15px; object-fit: cover;" loading="lazy">'
