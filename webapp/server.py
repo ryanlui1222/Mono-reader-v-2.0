@@ -109,7 +109,7 @@ def require_login(request):
 async def headers(request, call_next):
     response = await call_next(request)
     response.headers['Cache-Control'] = 'no-store'
-    response.headers['X-Monoreader-Version'] = 'editing-pwa-v9'
+    response.headers['X-Monoreader-Version'] = '1.03'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     # Native HTML form POSTs can send Origin: null under no-referrer.
@@ -124,7 +124,7 @@ LOGIN = '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name=
 
 @app.get('/health')
 def health():
-    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': 'editing-pwa-v9'}
+    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': '1.03'}
 
 
 @app.get('/login', response_class=HTMLResponse)
@@ -274,7 +274,7 @@ MODULE_TABLES = {'mono': ['articles', 'custom_resources'],
                  'bib': ['academic_pubs', 'bibliography_notes', 'custom_resources'],
                  'media': ['media_vault', 'custom_resources'], 'omni': ['omni_vault']}
 FIELDS = ['id','type','title','author','source','category','notes','summary','url','image',
-          'identifier','published','issue','volume','rating','shelf','stage','saved','news','added','pubtype']
+          'identifier','published','issue','volume','rating','shelf','stage','saved','news','added','pubtype','read_at']
 _schema_cache = {}
 
 
@@ -323,6 +323,7 @@ def normalized_select(table, cols, module):
     where=''
     if table == 'articles':
         values['type']="'article'"
+        values['read_at']=text('read_at')
         news=['WIRED.jp','CINRA','VERSE','界面文化','Radii','触乐','FNMNL']
         condition=' OR '.join(f"instr(lower({values['source']}),lower('{v}')) > 0" for v in news)
         values['news']=f'CASE WHEN {condition} THEN 1 ELSE 0 END'
@@ -365,7 +366,9 @@ def conditions(module, tab, sub, folder, q):
     where=[]; args=[]
     def eq(field,value):
         where.append(ident(field)+' = ?'); args.append(value)
-    if tab == '搜尋中心':
+    if tab == '管理總覽':
+        pass
+    elif tab == '搜尋中心':
         if not q.strip():
             where.append('0')
     elif module == 'mono':
@@ -375,6 +378,7 @@ def conditions(module, tab, sub, folder, q):
         if tab == '最新評論': eq('news',0)
         if tab == '文化快訊': eq('news',1)
         if tab == '我的收藏庫': eq('saved',1)
+        if tab == '已讀歷史': where.append("NULLIF(trim(read_at),'') IS NOT NULL")
     elif module == 'bib':
         if tab == '個人書庫':
             eq('type','book'); eq('shelf',sub)
@@ -477,11 +481,11 @@ async def explore(request: Request, source: str='', q: str=''):
 @app.get('/api/browse')
 async def browse(request: Request, module: str='mono', tab: str='全部來源總覽',
                  sub: str='', folder: str='', q: str='', source: str='全部',
-                 issue: str='全部', sort: str='added', asc: bool=False, page: int=1, bsource: str='', bissue: str=''):
+                 issue: str='全部', sort: str='added', asc: bool=False, page: int=1, bsource: str='', bissue: str='', sheet: bool=False):
     require_login(request)
     if page < 1 or page > 1000000 or any(len(v)>500 for v in (q,source,issue,folder,tab,sub,bsource,bissue)):
         raise HTTPException(400,'查詢參數超出範圍。')
-    if sort not in ('added','title','published','author','category','rating'):
+    if sort not in ('added','title','published','author','category','rating','read_at'):
         raise HTTPException(400,'不支援的排序。')
     sql=await module_sql(module)
     where,args=conditions(module,tab,sub,folder,q)
@@ -532,26 +536,78 @@ async def browse(request: Request, module: str='mono', tab: str='全部來源總
     _,counts=await cached_metadata(f'SELECT COUNT(*) AS total FROM ({base})',args)
     total=int(counts[0]['total'])
     shelf_view = (module == 'bib' and (tab == '個人書庫' or (tab == '文獻探索' and sub != '期刊論文'))) or (module == 'media' and tab != '搜尋中心' and sub != '網路資源分享卡')
-    size = 18 if shelf_view else 30
+    size = 30 if sheet else 18 if shelf_view else 30
     page=min(page,max(1,(total+size-1)//size))
     order=f'{ident(sort)} COLLATE NOCASE'
-    if sort in ('added','published'): order=date_expr(sort)
+    if sort in ('added','published','read_at'): order=date_expr(sort)
     if sort=='rating':
         order="CASE rating "+' '.join(f"WHEN '{v}' THEN {i}" for i,v in enumerate(['S','A','A-','B','B-','C','C-','待讀']))+' ELSE 99 END'
     # Trim only display payloads, after filtering/searching full text in SQL.
     projected=[]
     for k in FIELDS:
-        if k in ('notes','summary'): projected.append(f'substr({k},1,1200) AS {k}')
-        elif k=='image': projected.append("CASE WHEN length(image)<=30000 THEN image ELSE '' END AS image")
+        if not sheet and k in ('notes','summary'): projected.append(f'substr({k},1,1200) AS {k}')
+        elif not sheet and k=='image': projected.append("CASE WHEN length(image)<=30000 THEN image ELSE '' END AS image")
         else: projected.append(ident(k))
     _,items=await query('SELECT '+','.join(projected)+f' FROM ({base}) ORDER BY ({order}) IS NULL, {order} '+('ASC' if asc else 'DESC')+', id ASC LIMIT ? OFFSET ?',args+[size,(page-1)*size])
+    if sheet:
+        await attach_sheet_metadata(module, items)
+        if len(json.dumps(items,ensure_ascii=False).encode())>3500000:
+            raise HTTPException(413,'此頁資料過大，請先縮小搜尋範圍再開啟試算表。')
     for item in items:
         if not item.get('image'):
             item['image']='/api/image?module='+quote(module)+'&id='+quote(item['id'],safe='')
     return {'items':items,'total':total,'page':page,'page_size':size,
             'sources':[r['value'] for r in fs],'issues':[r['value'] for r in fi],
             'journals':journals,'grouped_source':grouped,'selected_issue':selected_issue,
-            'checked_at':int(time.time()),'version':'editing-pwa-v9'}
+            'checked_at':int(time.time()),'version':'1.03','read_supported':'read_at' in (await schema()).get('articles',{})}
+
+
+async def attach_sheet_metadata(module, items):
+    schemas=await schema()
+    groups={}
+    for item in items:
+        table,key=item['id'].split(':',1)
+        groups.setdefault(table,[]).append((key,item))
+    for table, members in groups.items():
+        cols=schemas[table]
+        keycol=next(cols[k] for k in ('id','link','identifier','url','source_url') if k in cols)
+        _,rows=await query(f'SELECT * FROM {ident(table)} WHERE {ident(keycol)} IN ('+','.join('?' for _ in members)+')',[key for key,_ in members])
+        bykey={str(row[keycol]):row for row in rows}
+        for key,item in members:
+            raw=bykey.get(key)
+            if raw is None: raise HTTPException(409,'資料剛被刪除，請重新載入試算表。')
+            item['_revision']=revision(raw)
+            mapping=edit_mapping(table,schemas)
+            # Display and sign the same snapshot; never edit truncated excerpts.
+            for field,column in mapping.items():
+                value=raw[column]
+                if field=='saved': value=bool(value)
+                elif field=='shelf': value={0:'未入書庫',1:'待讀書架',2:'已讀書籍',3:'實體書庫',4:'電子書架'}.get(value,'未入書庫')
+                elif field=='stage': value='待播' if value==1 else '典藏'
+                elif field=='pubtype': value='期刊論文' if value=='Journal' else '專書'
+                else: value='' if value is None else str(value)
+                item[field]=value
+            if table=='articles': item['read_at']=raw.get(cols.get('read_at','read_at')) or ''
+            item['_editable']=list(mapping)
+            item['_can_read']=table=='articles' and 'read_at' in cols
+
+@app.post('/api/read')
+async def mark_read(request: Request):
+    write_auth(request)
+    data=await body_json(request)
+    if not isinstance(data.get('read'),bool): raise HTTPException(400,'已讀狀態格式不正確。')
+    table,key,keycol,raw=await raw_item(data.get('module','mono'),data.get('id'))
+    if table!='articles': raise HTTPException(400,'已讀歷史目前只用於 Monoreader 文章。')
+    cols=(await schema())[table]
+    column=cols.get('read_at')
+    if not column: raise HTTPException(409,'請先完成 articles.read_at 資料庫更新，再標記已讀。')
+    now=datetime.now(timezone.utc).isoformat(timespec='seconds')
+    # Setting read twice preserves the first mark; never change source or bookmark.
+    value=f"COALESCE(NULLIF(trim({ident(column)}),''),?)" if data['read'] else 'NULL'
+    args=[now,key] if data['read'] else [key]
+    _,rows=await write_query(f'UPDATE {ident(table)} SET {ident(column)} = {value} WHERE {ident(keycol)} = ? RETURNING {ident(column)}',args)
+    if not rows: raise HTTPException(404,'文章已不存在。')
+    return {'ok':True,'read_at':rows[0][column]}
 
 
 @app.get('/api/folders')
@@ -698,9 +754,17 @@ async def update_item(request: Request):
     changes=data.get('changes')
     if not isinstance(changes,dict) or not changes: raise HTTPException(400,'沒有提交修改。')
     mapping=edit_mapping(table,await schema())
+    if table=='articles':
+        read_column=(await schema())[table].get('read_at')
+        if read_column: mapping['read']=read_column
     if any(k not in mapping for k in changes):
         raise HTTPException(400,'原資料表沒有這個可編輯欄位。本版不會自動新增欄位。')
-    values={mapping[k]:checked_value(k,v) for k,v in changes.items()}
+    values={}
+    for k,v in changes.items():
+        if k=='read':
+            if not isinstance(v,bool): raise HTTPException(400,'已讀狀態格式不正確。')
+            values[mapping[k]]=(raw.get(mapping[k]) or datetime.now(timezone.utc).isoformat(timespec='seconds')) if v else None
+        else: values[mapping[k]]=checked_value(k,v)
     # Atomic comparison prevents a concurrent writer overwriting any edited field
     # between the read above and this UPDATE, without needing a schema migration.
     guards=[f'{ident(keycol)} = ?'];args=list(values.values())+[key]
@@ -810,6 +874,11 @@ async def metadata_lookup(request: Request):
 
 # Public PWA assets only. No arbitrary file access or authenticated-page cache.
 PWA_TYPES = {"manifest.webmanifest": "application/manifest+json", "sw.js": "application/javascript", "pwa.js": "application/javascript", "offline.html": "text/html", "icon-192.png": "image/png", "icon-512.png": "image/png", "maskable-512.png": "image/png", "apple-touch-icon.png": "image/png"}
+
+@app.get('/management.js', include_in_schema=False)
+async def management_script(request: Request):
+    require_login(request)
+    return FileResponse(ROOT / 'management.js',media_type='application/javascript')
 
 @app.get('/{asset}', include_in_schema=False)
 def pwa_asset(asset: str):
