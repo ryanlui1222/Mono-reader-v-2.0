@@ -45,6 +45,9 @@ body.can-write #importButton:not([hidden]){display:inline-flex!important}
 .delete-zone{border-top:1px solid var(--line);margin-top:22px;padding-top:12px}
 .delete-zone input[type=checkbox]{display:inline-block;width:20px;vertical-align:middle}
 </style><style>
+.shelf-bottom{flex-wrap:wrap;gap:5px}.pubdate{font-size:.78rem;color:var(--muted)}
+.press-group{color:var(--muted);font-size:.88rem;margin:20px 0 10px}
+.publisher-folders .journal-folder{overflow-wrap:anywhere}
 .publisher-folders{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:28px}
 .explore-directory h2{font-size:17px;font-weight:600;margin:22px 0 12px}
 .explore-directory .journal-folder{min-width:0;overflow-wrap:anywhere}
@@ -81,7 +84,7 @@ body.can-write #importButton:not([hidden]){display:inline-flex!important}
 .mono-card .mono-read-stamp{display:block}
 </style></head><body>
 <aside><div class="brand">mono<b>reader</b></div><div class="subtitle">COLLECT YOUR CURIOSITY</div><nav id="desktopNav" aria-label="主模組"></nav><div class="aside-foot"><p>一個人的閱讀、研究與收藏。</p><p>真實資料 · 個人收藏</p><button data-action="refresh">更新目前頁面</button><form method="post" action="/logout"><button>登出</button></form></div></aside>
-<main><div id="connection" role="status" style="padding:14px;border:1px solid #b5c7ae;border-radius:8px;margin-bottom:16px">準備讀取目前頁面…</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><button data-action="refresh">↻ 更新目前頁面</button><button data-action="stats">資料表總數</button><button data-action="clearCache">清除裝置快取</button></div><div class="topline"><span>MONOREADER 1.04 / 你的私人知識與收藏空間</span><span><button data-action="theme" aria-label="切換深淺色">◐ 配色</button> <form method="post" action="/logout" style="display:inline"><button>登出</button></form></span></div><header class="hero"><div><div class="eyebrow" id="eyebrow"></div><h1 id="heading"></h1><p class="description" id="description"></p></div><div class="hero-actions"><button id="importButton" data-action="import">↙ 解析匯入</button><button class="primary" id="addButton" data-action="add">＋ 新增</button></div></header>
+<main><div id="connection" role="status" style="padding:14px;border:1px solid #b5c7ae;border-radius:8px;margin-bottom:16px">準備讀取目前頁面…</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><button data-action="refresh">↻ 更新目前頁面</button><button data-action="stats">資料表總數</button><button data-action="clearCache">清除裝置快取</button></div><div class="topline"><span>MONOREADER 1.05 / 你的私人知識與收藏空間</span><span><button data-action="theme" aria-label="切換深淺色">◐ 配色</button> <form method="post" action="/logout" style="display:inline"><button>登出</button></form></span></div><header class="hero"><div><div class="eyebrow" id="eyebrow"></div><h1 id="heading"></h1><p class="description" id="description"></p></div><div class="hero-actions"><button id="importButton" data-action="import">↙ 解析匯入</button><button class="primary" id="addButton" data-action="add">＋ 新增</button></div></header>
 <nav class="tabs" id="tabs" aria-label="功能分頁"></nav><div id="crumb" class="crumb"></div><div class="subtabs" id="subtabs" aria-label="子分類"></div><div class="summarybar"><span id="viewInfo"></span><span class="optional">真實資料 · 個人收藏</span></div>
 <section id="journalFolders" aria-label="期刊資料夾"></section><div class="controls"><input class="search" id="search" type="search" aria-label="搜尋" placeholder="搜尋目前分頁…"><select id="source" aria-label="篩選來源或分類"></select><select id="issue" aria-label="篩選期號"></select><select id="sort" aria-label="排序方式"></select><div class="toolbar-end"><button id="reverse" data-action="reverse">↓ 新到舊</button><button id="layout" data-action="layout">清單顯示</button><button id="sheetManage" data-action="sheet">試算表管理</button></div></div>
 <div class="sectionline"><span id="count"></span><span id="scope"></span></div><div id="batch" class="batchbar"></div><section id="content" aria-live="polite"></section><div id="pages" class="pagination"></div><p class="notice">完整資料庫分頁與搜尋 · 書架與影音每頁18筆，其他清單每頁30筆 · 啟用寫入後可手動新增與編輯。首次進入只載入目前版塊；已瀏覽頁面可使用此裝置快取，再於背景核對更新。</p></main>
@@ -138,7 +141,15 @@ function renderJournals(){
  if(state.source==='全部')area.innerHTML=`<div class="journal-grid">${journals.map(j=>`<button class="journal-folder" data-action="journalFolder" data-value="${E(j.name)}"><strong>▣ ${E(j.name)}</strong><small>${j.issues} 個期號／版本 · 開啟最新一期</small><small>${E(j.latest)}</small></button>`).join('')}</div>`;
  else if(result.grouped_source)area.innerHTML=`<div class="journal-current"><button data-action="journalBack">← 返回全部來源</button><p><strong>${E(state.source)}</strong> ／ ${state.issue==='全部'?'全部期號':E(result.selected_issue||'最新一期')}</p><p class="small">以下期號選單可切換歷史期數；最新一期按資料庫中的期號判定。</p></div>`;
 }
-function renderEntry(x){const info=[x.author,x.source,x.published||String(x.added||'').slice(0,10),x.issue,x.identifier].filter(Boolean);return `<article class="entry"><div class="entry-head"><div><div class="meta">${E(TYPE_LABEL[x.type]||x.category)}</div><h2>${itemTitle(x,true)}</h2><p class="entry-meta">${info.map(E).join(' · ')}</p></div><div class="item-actions"><button class="entry-details" data-action="edit" data-id="${E(x.id)}">詳情與筆記</button>${bookmarkButton(x)}${readButton(x)}</div></div>${x.type==='reference'?`<p class="entry-rating">重要性評級：${E(x.rating||'待讀')}</p>`:''}${x.summary?`<div class="entry-summary">${E(x.summary)}${x.summary.length>=1200?'…':''}</div>`:''}${x.notes?`<section class="entry-notes"><h3>我的筆記／閱讀心得</h3><div class="longtext">${E(x.notes)}</div>${x.notes.length>=1200?`<button data-action="edit" data-id="${E(x.id)}">清單為節錄，閱讀完整筆記 ↗</button>`:''}</section>`:''}</article>`}
+function isForthcoming(x,now=new Date()){
+ if(x.type!=='book'||!/^\d{4}-\d{2}(-\d{2})?$/.test(x.published||''))return false;
+ const today=new Date(now.getTime()+8*3600000).toISOString().slice(0,10);
+ return x.published>today.slice(0,x.published.length);
+}
+function bookDate(x){
+ return (isForthcoming(x)?'即將出版 · ':'')+(x.published||'');
+}
+function renderEntry(x){const info=[x.author,x.source,bookDate(x)||String(x.added||'').slice(0,10),x.issue,x.identifier].filter(Boolean);return `<article class="entry"><div class="entry-head"><div><div class="meta">${E(TYPE_LABEL[x.type]||x.category)}</div><h2>${itemTitle(x,true)}</h2><p class="entry-meta">${info.map(E).join(' · ')}</p></div><div class="item-actions"><button class="entry-details" data-action="edit" data-id="${E(x.id)}">詳情與筆記</button>${bookmarkButton(x)}${readButton(x)}</div></div>${x.type==='reference'?`<p class="entry-rating">重要性評級：${E(x.rating||'待讀')}</p>`:''}${x.summary?`<div class="entry-summary">${E(x.summary)}${x.summary.length>=1200?'…':''}</div>`:''}${x.notes?`<section class="entry-notes"><h3>我的筆記／閱讀心得</h3><div class="longtext">${E(x.notes)}</div>${x.notes.length>=1200?`<button data-action="edit" data-id="${E(x.id)}">清單為節錄，閱讀完整筆記 ↗</button>`:''}</section>`:''}</article>`}
 function monoCardAction(x,action){
  const isRead=action==='read',active=isRead?!!x.read_at:!!x.saved;
  const pending=(isRead?readPending:bookmarkPending).has(x.id);
@@ -155,7 +166,7 @@ function renderMonoCard(x,color){
 function renderCard(x,i){
  const color=COLORS[(db.items.indexOf(x)+6)%COLORS.length];
  if(isEntryView()||state.layout==='list')return renderEntry(x);
- if(isShelfView()&&state.layout==='grid')return `<article class="shelf ${x.category==='音樂與專輯'?'music':''}"><button class="cover" data-action="edit" data-id="${E(x.id)}" style="background:${color}" aria-label="開啟 ${E(x.title)}"><small>MONO / ${x.type==='media'?'MEDIA':'BOOKS'}</small><span class="covertext"><strong>${E(x.title)}</strong></span><span class="author">${E(x.author)}</span>${img(x.image)}</button><div class="shelf-info"><h2>${itemTitle(x)}</h2><p>${E(x.author||'未填創作者')}</p></div><div class="shelf-bottom"><span class="status">${E(tag(x))}</span></div></article>`;
+ if(isShelfView()&&state.layout==='grid')return `<article class="shelf ${x.category==='音樂與專輯'?'music':''}"><button class="cover" data-action="edit" data-id="${E(x.id)}" style="background:${color}" aria-label="開啟 ${E(x.title)}"><small>MONO / ${x.type==='media'?'MEDIA':'BOOKS'}</small><span class="covertext"><strong>${E(x.title)}</strong></span><span class="author">${E(x.author)}</span>${img(x.image)}</button><div class="shelf-info"><h2>${itemTitle(x)}</h2><p>${E(x.author||'未填創作者')}</p></div><div class="shelf-bottom"><span class="status">${E(tag(x))}</span>${x.type==='book'&&isExplore()&&x.published?'<small class="pubdate">'+E(bookDate(x))+'</small>':''}</div></article>`;
  if(x.type==='article')return renderMonoCard(x,color);
  return `<article class="card">${x.type==='omni'?`<div class="omni-image" style="background:${color}">${img(x.image)||'<span>▧</span>'}</div>`:''}<div class="body"><div class="${x.type==='article'?'article':''}"><div><div class="meta">${E(x.source||x.category||'收藏')} ${x.issue?' / '+E(x.issue):''}</div><h2>${itemTitle(x,x.type==='article')}</h2><p class="item-notes">${E(x.summary||x.notes||x.author||'')}</p><div class="sourcepill">${E(x.author)} · ${E((x.added||'').slice(0,10))} · ${E(tag(x))}</div></div>${x.type==='article'?`<div class="art" style="background:${color}">${img(x.image)||'◌'}</div>`:''}</div><div class="card-foot"><button data-action="edit" data-id="${E(x.id)}">詳情與筆記 ↗</button>${bookmarkButton(x)}${readButton(x)}${x.type==='article'&&!externalUrl(x.url)?'<span class="small">暫無外部連結</span>':''}</div></div></article>`;
 }
@@ -165,14 +176,14 @@ function openEditor(id){
  const x=db.items.find(x=>x.id===id);if(!x)return;editing=id;
  $('editorHeading').textContent=(TYPE_LABEL[x.type]||'項目')+' · 詳情與筆記';
  $('deleteButton').hidden=true;
- const url=externalUrl(x.url),fields=[['文章類型',x.type==='article'?tag(x):''],['作者／創作者',x.author],['來源／出版社',x.source],['分類',x.category],['書架',x.shelf&&x.type==='book'?x.shelf:''],['待播／典藏',x.type==='media'?x.stage:''],['ISBN／DOI',x.identifier],['出版日期',x.published],['期號',x.issue],['重要性評級',x.type==='reference'?x.rating:''],['加入／擷取時間',x.added?String(x.added).replace('T',' ').replace(/Z$/,' UTC'):'']].filter(([,v])=>v!==undefined&&v!==null&&v!=='');
+ const url=externalUrl(x.url),fields=[['文章類型',x.type==='article'?tag(x):''],['作者／創作者',x.author],['來源／出版社',x.source],['分類',x.category],['書架',x.shelf&&x.type==='book'?x.shelf:''],['待播／典藏',x.type==='media'?x.stage:''],['ISBN／DOI',x.identifier],['出版日期',bookDate(x)],['期號',x.issue],['重要性評級',x.type==='reference'?x.rating:''],['加入／擷取時間',x.added?String(x.added).replace('T',' ').replace(/Z$/,' UTC'):'']].filter(([,v])=>v!==undefined&&v!==null&&v!=='');
  $('fields').innerHTML=`<div class="detail-title"><h2>${E(x.title)}</h2>${url?`<a class="inline-link" href="${E(url)}" target="_blank" rel="noopener noreferrer">開啟原文／相關網站 ↗</a>`:''}</div><section class="detail-notes"><h3>我的筆記／閱讀心得</h3><div class="longtext ${x.notes?'':'muted'}">${E(x.notes||'尚未填寫筆記。')}</div></section>${x.summary?`<section class="detail-summary"><h3>摘要／簡介</h3><div class="longtext">${E(x.summary)}</div></section>`:''}<details class="detail-metadata"><summary>書目與其他資料</summary><dl>${fields.map(([k,v])=>`<div><dt>${E(k)}</dt><dd>${E(v)}</dd></div>`).join('')}</dl>${url?`<p class="detail-url"><a href="${E(url)}" target="_blank" rel="noopener noreferrer">${E(url)}</a></p>`:''}${img(x.image,'detail-image')}</details><p class="small">${BOOT.writes?'可按「編輯資料」修改，儲存後會同步至資料庫。':'目前為唯讀，尚未啟用寫入。'}</p>`;
  $('fields').innerHTML+=`<div class="actions">${bookmarkButton(x)}${readButton(x)}<button type="button" data-action="backupItem" data-id="${E(x.id)}">下載本筆備份</button>${BOOT.writes&&x._editable?.length?`<button type="button" class="primary" data-action="startEdit" data-id="${E(x.id)}">編輯資料</button>`:''}</div>`;
  $('editor').showModal();$('editor').scrollTop=0;
 }
 
 const BOOT=window.MONOREADER_BOOT||{expires:0,cacheKey:'unavailable'};
-const PREFIX='monoreader-pages-', CACHE=PREFIX+'1.04-'+BOOT.cacheKey, DAY=86400000;
+const PREFIX='monoreader-pages-', CACHE=PREFIX+'1.05-'+BOOT.cacheKey, DAY=86400000;
 let state={bsource:'',bkind:'',bissue:'',blabel:'',module:'mono',tab:'全部來源總覽',sub:'',folder:'',query:'',source:'全部',issue:'全部',sort:'added',asc:false,page:1,layout:'grid',manage:false};
 let db={items:[],folders:[],theme:'light'}, result={items:[],total:0,page:1,page_size:30,sources:[],issues:[]}, timer, editing=null;
 let generation=0, controller, searchTimer, busy=false, checked=0, entries={}, detailGeneration=0;
@@ -251,7 +262,9 @@ function renderExplore(){
  const card=(x,kind)=>`<button class="journal-folder" data-action="bibSource" data-kind="${kind}" data-value="${E(x.name)}"><strong>▣ ${E(x.name)}</strong><small>${x.total} ${kind==='book'?'本書籍':'篇論文'}</small></button>`;
  if(!state.bsource){
  const pubs=result.publishers||[],other=result.other_publishers||[],journals=result.journal_folders||[];
- $('content').innerHTML='<h2>關注出版社 · 出版專書</h2><div class="publisher-folders">'+pubs.map(x=>card(x,'book')).join('')+'</div><h2>學術期刊 · 期刊論文</h2><div class="journal-grid">'+journals.map(x=>card(x,'journal')).join('')+'</div>'+(other.length?'<details><summary>其他出版社（'+other.length+'）</summary><div class="journal-grid">'+other.map(x=>card(x,'book')).join('')+'</div></details>':'');
+ const japanese=new Set(['青土社','東京大學出版會','京都大學學術出版會','名古屋大學出版會','以文社']);
+ const group=(label,items)=>items.length?'<h3 class="press-group">'+label+'</h3><div class="publisher-folders">'+items.sort((a,b)=>a.name.localeCompare(b.name,'en')).map(x=>card(x,'book')).join('')+'</div>':'';
+ $('content').innerHTML='<h2>關注出版社 · 出版專書</h2>'+group('英文出版社',pubs.filter(x=>!japanese.has(x.name)))+group('日文出版社',pubs.filter(x=>japanese.has(x.name)))+'<h2>學術期刊 · 期刊論文</h2><div class="journal-grid">'+journals.map(x=>card(x,'journal')).join('')+'</div>'+(other.length?'<details><summary>其他出版社（'+other.length+'）</summary><div class="journal-grid">'+other.map(x=>card(x,'book')).join('')+'</div></details>':'');
  if(busy)$('count').textContent='正在讀取資料夾…';
  }else{
  const issues=result.issue_folders||[];
@@ -306,7 +319,7 @@ async function load(force=false){
   const body=await fetchPage(key,force);
   if(seq!==generation||epoch!==cacheEpoch)return;
   busy=false;apply(body);scheduleNext(key,body);
-  status('已更新 · '+new Date().toLocaleTimeString()+' · 完整資料庫查詢 · 版本 1.04');
+  status('已更新 · '+new Date().toLocaleTimeString()+' · 完整資料庫查詢 · 版本 1.05');
  }catch(e){
   if(e.name==='AbortError'||seq!==generation||epoch!==cacheEpoch)return;
   busy=false;render();status((usable?'更新失敗，目前顯示快取，可能不是最新資料。':'讀取失敗。')+' '+e.message+' 可按「更新目前頁面」重試。');

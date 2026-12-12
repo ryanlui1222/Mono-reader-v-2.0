@@ -109,7 +109,7 @@ def require_login(request):
 async def headers(request, call_next):
     response = await call_next(request)
     response.headers['Cache-Control'] = 'no-store'
-    response.headers['X-Monoreader-Version'] = '1.03'
+    response.headers['X-Monoreader-Version'] = '1.05'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     # Native HTML form POSTs can send Origin: null under no-referrer.
@@ -124,7 +124,7 @@ LOGIN = '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name=
 
 @app.get('/health')
 def health():
-    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': '1.03'}
+    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': '1.05'}
 
 
 @app.get('/login', response_class=HTMLResponse)
@@ -425,6 +425,17 @@ def issue_order(source, added=''):
 
 
 PUBLISHERS = {
+ '京都大學學術出版會':['京都大學學術出版會', '京都大学学術出版会', 'Kyoto University Press'],
+ '名古屋大學出版會':['名古屋大學出版會', '名古屋大学出版会', 'Nagoya University Press', 'The University of Nagoya Press'],
+ '以文社':['以文社', 'Ibunsha'],
+ 'University of Minnesota Press':['University of Minnesota Press', 'The University of Minnesota Press'],
+ 'Columbia University Press':['Columbia University Press'],
+ 'University of California Press':['University of California Press'],
+ 'University of Chicago Press':['University of Chicago Press', 'The University of Chicago Press'],
+ 'Harvard University Press':['Harvard University Press'],
+ 'NYU Press':['NYU Press', 'New York University Press'],
+ 'Zone Books':['Zone Books'],
+
  '青土社':['青土社','Seidosha'],
  '東京大學出版會':['東京大學出版會','東京大学出版会','University of Tokyo Press'],
  'Duke University Press':['Duke University Press','Duke','Duke University Press (DUP)'],
@@ -461,10 +472,10 @@ async def explore(request: Request, source: str='', q: str=''):
     sql=await module_sql('bib')
     src=source_expr()
     if not source:
-        _,rows=await query(f"SELECT type,{src} AS name,count(*) AS total FROM ({sql}) WHERE type IN ('book','journal') AND instr(lower({src}),lower(?))>0 GROUP BY type,{src} ORDER BY name COLLATE NOCASE",[q.strip()])
+        _,rows=await query(f"SELECT type,{src} AS name,count(*) AS total FROM ({sql}) WHERE type IN ('book','journal') GROUP BY type,{src} ORDER BY name COLLATE NOCASE")
         publishers=[{'name':name,'total':sum(int(r['total']) for r in rows if r['type']=='book' and r['name']==name)} for name in PUBLISHERS if not q.strip() or q.strip().lower() in name.lower() or any(q.strip().lower() in a.lower() for a in PUBLISHERS[name])]
-        other=[r for r in rows if r['type']=='book' and r['name'] not in PUBLISHERS]
-        journals=[r for r in rows if r['type']=='journal']
+        other=[r for r in rows if r['type']=='book' and r['name'] not in PUBLISHERS and q.strip().casefold() in r['name'].casefold()]
+        journals=[r for r in rows if r['type']=='journal' and q.strip().casefold() in r['name'].casefold()]
         return {'publishers':publishers,'other_publishers':other,'journal_folders':journals,'items':[]}
     key=issue_expr()
     _,rows=await query(f"SELECT {key} AS key,count(*) AS total,MAX({date_expr('published')}) AS newest FROM ({sql}) WHERE type='journal' AND {src}=? GROUP BY {key}",[source])
@@ -559,7 +570,7 @@ async def browse(request: Request, module: str='mono', tab: str='全部來源總
     return {'items':items,'total':total,'page':page,'page_size':size,
             'sources':[r['value'] for r in fs],'issues':[r['value'] for r in fi],
             'journals':journals,'grouped_source':grouped,'selected_issue':selected_issue,
-            'checked_at':int(time.time()),'version':'1.03','read_supported':'read_at' in (await schema()).get('articles',{})}
+            'checked_at':int(time.time()),'version':'1.05','read_supported':'read_at' in (await schema()).get('articles',{})}
 
 
 async def attach_sheet_metadata(module, items):
