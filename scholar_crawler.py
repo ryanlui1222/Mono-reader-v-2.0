@@ -8,7 +8,10 @@ import base64
 import libsql_client
 import urllib.parse
 import feedparser
-from datetime import datetime
+from datetime import datetime, date, timedelta
+import calendar
+import unicodedata
+from urllib.parse import urljoin, urlsplit, parse_qs
 from bs4 import BeautifulSoup
 from PIL import Image  # 🌟 新增：用於圖片壓縮
 import io              # 🌟 新增：用於記憶體緩衝區
@@ -145,7 +148,7 @@ def get_best_cover(isbn, title, author, publisher):
 def fetch_from_crossref(member_id, publisher_name):
     print(f"🔍 [Crossref] 正在擷取 {publisher_name}...")
     url = f"https://api.crossref.org/members/{member_id}/works"
-    params = {"filter": "type:book,type:monograph", "sort": "published", "order": "desc", "rows": 30}
+    params = {"filter": BOOK_TYPES + ",until-pub-date:" + shift_month(datetime.now(HK).date(), 3).isoformat(), "sort": "published", "order": "desc", "rows": 30}
     headers = {"User-Agent": "BiblioappCloud/1.0"}
     
     try:
@@ -164,12 +167,12 @@ def fetch_from_crossref(member_id, publisher_name):
         records = []
         for item in items[:20]:
             title = item.get("title", ["未命名書籍"])[0]
-            authors_list = item.get("author", [])
+            authors_list = item.get('author') or item.get('editor') or []
             author = ", ".join([f"{a.get('given', '')} {a.get('family', '')}".strip() for a in authors_list]) or publisher_name
             
             date_obj = item.get("issued") or item.get("published-print") or {}
             date_parts = date_obj.get("date-parts", [[]])[0]
-            pub_date = f"{date_parts[0]}-{date_parts[1]:02d}" if len(date_parts) >= 2 else str(date_parts[0]) if date_parts else "未知日期"
+            pub_date = date_string(date_parts) if date_parts else "未知日期"
             
             isbn_list = item.get("ISBN", [])
             isbn_clean = re.sub(r'[^0-9X]', '', str(isbn_list[0])) if isbn_list else ""
@@ -668,14 +671,21 @@ def check_schema(client):
     return columns, {'source_name','status','last_check','error_msg'} <= health_cols
 
 
-def save_to_db(items, client=None, columns=None):
+def save_to_db(items, client=None, columns=None, discovery=False):
     owned = client is None
     if owned:
         client = RetryingDatabase()
     try:
         columns = columns or check_schema(client)[0]
         manual_guard = ' WHERE COALESCE(academic_pubs.is_manual, 0) = 0' if 'is_manual' in columns else ''
-        sql = '''INSERT INTO academic_pubs
+        if discovery:
+            # Protect personal records and other publishers, even on ISBN collision.
+            manual_guard = (manual_guard or ' WHERE 1=1') + """
+              AND academic_pubs.type='Book' AND COALESCE(academic_pubs.book_status,0)=0
+              AND academic_pubs.publisher_journal=excluded.publisher_journal"""
+        image_expr = ("COALESCE(NULLIF(academic_pubs.image,''),excluded.image)" if discovery
+                      else "COALESCE(NULLIF(excluded.image,''),academic_pubs.image)")
+        sql = f'''INSERT INTO academic_pubs
             (type,title,author,publisher_journal,issue_volume,identifier,publish_date,abstract,link,image,category,book_status)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,0)
             ON CONFLICT(identifier) DO UPDATE SET
@@ -687,7 +697,7 @@ def save_to_db(items, client=None, columns=None):
               publish_date=COALESCE(NULLIF(excluded.publish_date,''),academic_pubs.publish_date),
               abstract=COALESCE(NULLIF(excluded.abstract,''),academic_pubs.abstract),
               link=COALESCE(NULLIF(excluded.link,''),academic_pubs.link),
-              image=COALESCE(NULLIF(excluded.image,''),academic_pubs.image)
+              image={image_expr}
         ''' + manual_guard
         statements = []
         for item in items:
@@ -697,7 +707,9 @@ def save_to_db(items, client=None, columns=None):
                       'issue_volume','identifier','publish_date','abstract','link','image')]
             statements.append((sql, values + [item.get('category') or '未分類']))
         if statements:
-            client.batch(statements)
+            size = 40 if discovery else len(statements)
+            for start in range(0,len(statements),size):
+                client.batch(statements[start:start+size])
     finally:
         if owned:
             client.close()
@@ -802,11 +814,422 @@ def crawl_polity(countries=('GB', 'US')):
         time.sleep(.2)
     return records
 
+
+# Biblioapp 1.05. Window boundaries use the source's actual date precision.
+HK = timezone(timedelta(hours=8))
+KYOTO = '京都大学学術出版会'
+NAGOYA = '名古屋大学出版会'
+IBUN = '以文社'
+CALIFORNIA = 'University of California Press'
+CHICAGO = 'University of Chicago Press'
+ZONE = 'Zone Books'
+BOOK_PREFIXES = {
+    'University of Minnesota Press': '10.5749',
+    'Columbia University Press': '10.7312',
+    'Harvard University Press': '10.4159',
+    'NYU Press': '10.18574',
+    CHICAGO: '10.7208',
+}
+NEW_PRESSES = [KYOTO, NAGOYA, IBUN, CALIFORNIA, ZONE, *BOOK_PREFIXES]
+BOOK_TYPES = 'type:book,type:monograph,type:edited-book'
+
+
+def shift_month(day, delta):
+    y, m = divmod(day.year * 12 + day.month - 1 + delta, 12)
+    return date(y, m + 1, min(day.day, calendar.monthrange(y, m + 1)[1]))
+
+
+def publication_window(client, name, today):
+    # last_check is advanced only AFTER all writes for this publisher succeed.
+    last = None
+    if client:
+        rows = client.execute('SELECT last_check,error_msg FROM crawler_health WHERE source_name=?', [name]).rows
+        if rows and rows[0][0] and not str(rows[0][1]).startswith('[initial] '):
+            dt = datetime.fromisoformat(str(rows[0][0]).replace('Z', '+00:00'))
+            last = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(HK).date()
+    return (last or shift_month(today, -12), shift_month(today, 3), last is None)
+
+
+def in_window(stamp, start, end):
+    if not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', stamp):
+        return False
+    if len(stamp) == 4:
+        # A future year alone is insufficient evidence of publication within 3 months.
+        return int(stamp) == shift_month(end, -3).year
+    date.fromisoformat(stamp + ('-01' if len(stamp) == 7 else ''))
+    return start.isoformat()[:len(stamp)] <= stamp <= end.isoformat()[:len(stamp)]
+
+
+def book_isbn(raw):
+    digits = re.sub(r'[^0-9]', '', str(raw or ''))
+    if len(digits) == 13 and digits.startswith(('978','979')) and not sum(
+            int(n) * (3 if i % 2 else 1) for i, n in enumerate(digits)) % 10:
+        return digits
+    return ''
+
+
+def book(name, stamp, title, author, isbn, url, image='', summary=''):
+    if not title or not stamp or not url.startswith('https://'):
+        raise ValueError(f'{name}: incomplete book metadata at {url}')
+    ident = book_isbn(isbn)
+    if not image and ident:
+        image = f'https://covers.openlibrary.org/b/isbn/{ident}-M.jpg?default=false'
+    return dict(type='Book', title=title.strip(), author=author.strip(),
+                publisher_journal=name, issue_volume='', identifier=ident or url,
+                publish_date=stamp, abstract=summary[:5000], link=url,
+                image=image if image.startswith('https://') else '', category='未分類')
+
+
+def cr_books(name, start, end):
+    aliases = {name, 'The ' + name}
+    if name == 'NYU Press':
+        aliases.add('New York University Press')
+    url = f'https://api.crossref.org/prefixes/{BOOK_PREFIXES[name]}/works'
+    # Include partially dated books at a month boundary. Recheck dates locally.
+    filters = f'{BOOK_TYPES},from-pub-date:{start.replace(day=1)},until-pub-date:{end}'
+    offset, seen = 0, set()
+    while True:
+        page = get_json(url, {'filter': filters, 'sort':'published', 'order':'desc',
+                              'rows':100, 'offset':offset})
+        items = page['items']
+        before = len(seen)
+        for item in items:
+            doi = item['DOI'].lower()
+            if doi in seen:
+                continue
+            seen.add(doi)
+            if (item.get('publisher') or '').strip() not in aliases:
+                continue
+            stamp = date_string((item.get('published') or {}).get('date-parts', [[]])[0] or date_parts(item))
+            if not in_window(stamp, start, end):
+                continue
+            title = ': '.join(plain(v[0]) for v in [item.get('title'),item.get('subtitle')] if v)
+            people = item.get('author') or item.get('editor') or []
+            author = ', '.join(p.get('name') or ' '.join(filter(None,[p.get('given'),p.get('family')])) for p in people)
+            isbns = [i.get('value') for i in item.get('isbn-type',[]) if i.get('type') == 'print']
+            isbns.extend(item.get('ISBN') or [])
+            identifiers = list(dict.fromkeys(filter(None,map(book_isbn,isbns))))
+            record = book(name, stamp, title, author, next(iter(identifiers),''), 'https://doi.org/'+doi,
+                          summary=plain(item.get('abstract')))
+            record['_isbns'] = identifiers
+            yield record
+        offset += len(items)
+        if offset >= int(page['total-results']):
+            break
+        if not items or len(seen) == before:
+            raise ValueError(f'{name}: incomplete Crossref pagination')
+
+
+def source_page(url):
+    time.sleep(2.1 if urlsplit(url).hostname == 'press.uchicago.edu' else .35)
+    r = HTTP.get(url, timeout=(10,35))
+    r.raise_for_status()
+    if urlsplit(r.url).hostname != urlsplit(url).hostname:
+        raise ValueError(f'Unexpected redirect from {url}')
+    return BeautifulSoup(r.content, 'html.parser')
+
+
+def meta(soup, key):
+    node = soup.find('meta', attrs={'property' if ':' in key else 'name': key})
+    return node.get('content','').strip() if node else ''
+
+
+def words(node):
+    return ' '.join(node.stripped_strings) if node else ''
+
+
+def month_label(raw):
+    for fmt in ['%B %Y','%b %Y']:
+        try:
+            return datetime.strptime(raw, fmt).strftime('%Y-%m')
+        except ValueError:
+            pass
+    raise ValueError('Unexpected publication month: ' + raw[:60])
+
+
+def jp_date(raw):
+    m = re.search(r'(20\d\d)[年/](\d{1,2})(?:月(?:(\d{1,2})日)?)?', unicodedata.normalize('NFKC',raw))
+    return date_string(tuple(int(n) for n in m.groups() if n)) if m else ''
+
+
+def kyoto_books(start, end):
+    root = 'https://www.kyoto-up.or.jp'
+    seen = set()
+    for skip in range(0,400,20):
+        # Detail search includes forthcoming titles, unlike the short new releases page.
+        page = source_page(f'{root}/search.php?st=2&start={skip}')
+        links = list(dict.fromkeys(a['href'] for a in page.select('a[href^="/books/"]')))
+        dates = []
+        for href in links:
+            if href in seen or not re.fullmatch(r'/books/[\w.-]+',href):
+                continue
+            seen.add(href)
+            url = root+href
+            b = source_page(url)
+            stamp = jp_date(' '.join(words(x) for x in b.select('.book_desc_info') if '発行年月' in words(x)))
+            if not stamp:
+                raise ValueError('Kyoto: missing publication month at '+url)
+            dates.append(stamp)
+            if in_window(stamp,start,end):
+                title = ' '.join(words(n) for n in b.select('.book_desc_title,.book_desc_subtitle'))
+                yield book(KYOTO,stamp,title,words(b.select_one('.book_desc_author')),
+                           href.split('/')[-1],url,meta(b,'og:image'),meta(b,'og:description'))
+        if not dates:
+            raise ValueError('Kyoto: empty or repeated results')
+        if max(dates) < start.isoformat()[:7] or not any('次' in a.text for a in page.select('.page_link')):
+            return
+    raise ValueError('Kyoto: pagination limit reached')
+
+
+def feed_links(url):
+    try:
+        r = HTTP.get(url,timeout=(8,20))
+        r.raise_for_status()
+        return [e.link for e in feedparser.parse(r.content).entries if e.get('link')]
+    except requests.RequestException:
+        return []  # The official paginated archive remains available.
+
+
+def nagoya_books(start, end):
+    root = 'https://www.unp.or.jp'
+    feed = feed_links(root+'/category/new/feed')
+    home = source_page(root+'/')
+    for heading in home.select('#sidebar02 h3'):
+        if '近刊' not in words(heading.find_previous('h2')):
+            continue
+        stamp = jp_date(words(heading))
+        if not in_window(stamp,start,end):
+            continue
+        nodes = list(heading.find_next_siblings('p',limit=3))
+        if len(nodes)<3 or not nodes[2].select_one('a[href*="/ISBN/"]'):
+            continue
+        url = urljoin(root,nodes[2].a['href'])
+        yield book(NAGOYA,stamp,words(nodes[0]),next(nodes[1].stripped_strings,''),
+                   url.split('/')[-1],url)
+    # Feed dates are post dates. Resolve the release month from the archive.
+    stamp = ''
+    for n in range(1,16):
+        url = root+'/category/new'+(f'/page/{n}' if n>1 else '')
+        page = source_page(url)
+        rows = page.select('.category-new .alpha h3 a[href*="ISBN"]')
+        if not rows:
+            raise ValueError('Nagoya: unrecognized archive')
+        for a in sorted(rows, key=lambda a: feed.index(a['href']) if a['href'] in feed else len(feed)):
+            block = a.find_parent(class_='category-new')
+            header = a.find_previous('p',class_='post_date')
+            stamp = jp_date(words(header)) or stamp
+            if not stamp:
+                raise ValueError('Nagoya: missing publication month')
+            if not in_window(stamp,start,end):
+                continue
+            ps = block.select('.alpha > .entry > p')
+            img = block.select_one('img[src]')
+            detail_url = urljoin(root,a['href'])
+            yield book(NAGOYA,stamp,words(a),next(ps[-1].stripped_strings,'') if ps else '',
+                       a['href'].split('/')[-1],detail_url,
+                       urljoin(root,img['src']) if img else '',words(ps[0]) if len(ps)>1 else '')
+        if stamp < start.isoformat()[:7] or not page.select_one(f'a[href$="/page/{n+1}"]'):
+            break
+    else:
+        raise ValueError('Nagoya: pagination limit reached')
+
+
+
+def ibun_books(start, end):
+    base = 'https://www.ibunsha.co.jp/category/new-titles/'
+    pending = feed_links(base+'feed/')
+    seen = set()
+    for i in range(1,16):
+        page = source_page(base if i==1 else base+f'page/{i}/')
+        rows = page.select('article.category-new-titles')
+        if not rows:
+            raise ValueError('Ibunsha: unrecognized archive')
+        pending.extend(a['href'] for row in rows for a in row.select('a[href*="/books/"]'))
+        dates = []
+        for url in dict.fromkeys(pending):
+            if url in seen or not url.startswith('https://www.ibunsha.co.jp/books/'):
+                continue
+            seen.add(url)
+            b = source_page(url)
+            raw = unicodedata.normalize('NFKC',words(b.select_one('article .entry-content')))
+            match = re.search(r'(20\d\d年\s*\d+月(?:\s*\d+日)?)\s*(?:発売|刊行|発行|予定|発刊)',raw)
+            stamp = jp_date(re.sub(r'\s+','',match[1])) if match else jp_date(raw[:200])
+            if not stamp:
+                raise ValueError('Ibunsha: missing release date at '+url)
+            dates.append(stamp)
+            if not in_window(stamp,start,end):
+                continue
+            head = meta(b,'og:title') or words(b.title).split(' – ')[0]
+            title,_,author = re.sub(r'^【[^】]*】','',head).partition('／')
+            isbn = re.search(r'ISBN(?:-13)?[\s:]*((?:97[89])(?:[-\s]*\d){10})',raw)
+            yield book(IBUN,stamp,title,author,isbn[1] if isbn else url.split('/')[-2],
+                       url,meta(b,'og:image'),meta(b,'og:description'))
+        pending = []
+        if not dates:
+            raise ValueError('Ibunsha: no dated books')
+        if min(dates)<start.isoformat() or not page.select_one('a.next.page-numbers'):
+            return
+    raise ValueError('Ibunsha: pagination limit reached')
+
+
+def california_books(start,end):
+    root = 'https://www.ucpress.edu'
+    seen = set()
+    for n in range(1,81):
+        page = source_page(root+'/books/browse'+(f'?page={n}' if n>1 else ''))
+        dates = []
+        for card in page.select('div[class*="BookCard_bookCard__"]'):
+            a = card.select_one('a[href^="/books/"]')
+            if not a or a['href'] in seen:
+                continue
+            seen.add(a['href'])
+            stamp = month_label(words(card.select_one('.text-neutral-70')))
+            dates.append(stamp)
+            if not in_window(stamp,start,end):
+                continue
+            url = root+a['href']
+            title = re.sub(r'\s+: ',': ',words(a))
+            author = re.sub(r'^by\s+','',words(a.find_next_sibling('div')))
+            author = re.sub(r'\s+\(\s*(Author|Editor)\s*\)','',author).replace(' ,',',')
+            img = card.select_one('img[src]')
+            src = img['src'] if img else ''
+            image = parse_qs(urlsplit(src).query).get('url',[src])[0]
+            isbn = re.search(r'(97[89]\d{10})',image)
+            if not isbn:
+                detail = source_page(url)
+                image = meta(detail,'og:image')
+                isbn = re.search(r'ISBN:\s*(97[89]\d{10})',words(detail))
+            yield book(CALIFORNIA,stamp,title,author,isbn[1] if isbn else '',url,image)
+        if not dates:
+            raise ValueError('UC Press: no new page of dated titles')
+        if max(dates)<start.isoformat()[:7]:
+            return
+    raise ValueError('UC Press: pagination limit reached')
+
+
+def zone_books(start, end):
+    root = 'https://www.zonebooks.org'
+    seen = set()
+    for n in range(1,12):
+        page = source_page(root+'/books'+(f'?page={n}' if n>1 else ''))
+        years = []
+        for a in page.select('a[href^="/books/"]'):
+            path = a['href']
+            if path in seen or not re.match(r'^/books/\d+-',path):
+                continue
+            seen.add(path)
+            b = source_page(root+path)
+            raw = words(b)
+            year = re.search(r'Published:\s*([^:]{0,24}?)(20\d{2})',raw)
+            isbn = re.search(r'ISBN:\s*([\d-]+)',raw)
+            if not year:
+                raise ValueError('Zone: missing publication year at '+path)
+            years.append(year[2])
+            stamp = year[2]
+            for month, number in POLITY_MONTHS.items():
+                if month[:3].casefold() in year[1].casefold():
+                    stamp += f'-{number:02d}'
+                    break
+            if in_window(stamp,start,end):
+                yield book(ZONE,stamp,words(b.h1),words(b.select_one('.book-banner__authors')),
+                           isbn[1] if isbn else '',root+path,meta(b,'og:image'),
+                           words(b.select_one('.book-description')))
+        if not years:
+            raise ValueError('Zone: no dated books')
+        if min(years)<start.isoformat()[:4] or not page.select_one(f'a[href="/books?page={n+1}"]'):
+            return
+    raise ValueError('Zone: pagination limit reached')
+
+
+def chicago_books(start,end):
+    # Chicago's sitemap has no dates. Use Crossref for historical coverage,
+    # and the publisher's current HTML catalog for not-yet-registered books.
+    root = 'https://press.uchicago.edu'
+    records = list(cr_books(CHICAGO,start,end))
+    index = source_page(root+'/books/catalogs.html')
+    links = {a['href'] for a in index.select('a[href^="/ucp/books/sortedCatalog/"]')}
+    if not links and not index.select_one('a[href*="seasonal-catalogs/"]'):
+        raise ValueError('Chicago: seasonal catalog index changed')
+    seen = set()
+    for path in sorted(links):
+        page = source_page(root+path)
+        urls = {a['href'] for a in page.select('a[href^="/ucp/books/book/chicago/"]')}
+        if not urls:
+            raise ValueError('Chicago: seasonal catalog contains no Chicago books')
+        for href in sorted(urls-seen):
+            seen.add(href)
+            b = source_page(root+href)
+            stamp = month_label(meta(b,'pubdate'))
+            if not in_window(stamp,start,end):
+                continue
+            ids = list(dict.fromkeys(re.findall(r'pubDateJson\[(97[89]\d{10})\]',str(b))))
+            row = book(CHICAGO,stamp,meta(b,'booktitle'),meta(b,'authorname'),
+                       next(iter(ids),''),root+href,meta(b,'og:image'),meta(b,'og:description'))
+            row['_isbns'] = ids
+            yield row
+    yield from records
+
+
+def changed_books(client, name, records):
+    # Do not repeatedly write older year-only entries or replace a more precise date.
+    if not records:
+        return []
+    fields = ('identifier','title','author','publish_date','link')
+    existing = client.execute('SELECT '+','.join(fields)+
+        " FROM academic_pubs WHERE type='Book' AND publisher_journal=?", [name]).rows
+    known = {row[0]:tuple(row[1:]) for row in existing}
+    changes = []
+    for row in records:
+        old = known.get(row['identifier'])
+        if old and (old == tuple(row[k] for k in fields[1:]) or
+                    (len(old[2] or '') > len(row['publish_date']) and
+                     old[2].startswith(row['publish_date']))):
+            continue
+        changes.append(row)
+    return changes
+
+
+def new_books(name, start, end):
+    fetch = {KYOTO:kyoto_books, NAGOYA:nagoya_books, IBUN:ibun_books,
+             CALIFORNIA:california_books, ZONE:zone_books, CHICAGO:chicago_books}.get(name)
+    rows = fetch(start,end) if fetch else cr_books(name,start,end)
+    seen = set()
+    for row in rows:
+        ids = set(row.pop('_isbns', [])) | {row['identifier'],row['link']}
+        if seen.isdisjoint(ids):
+            yield row
+        seen.update(ids)
+
+
+
+def beyond_horizon(raw, today):
+    """Apply the upper limit to existing sources without changing their original date format."""
+    from email.utils import parsedate_to_datetime
+    stamp = str(raw or '').strip()
+    iso = re.match(r'^\d{4}(?:-\d{2}(?:-\d{2})?)?(?=$|T|\s)',stamp)
+    if iso:
+        stamp = iso[0]
+    else:
+        try:
+            stamp = parsedate_to_datetime(stamp).date().isoformat()
+        except (TypeError, ValueError, OverflowError):
+            for fmt in ('%B %Y','%b %Y','%d %B %Y','%B %d, %Y'):
+                try:
+                    stamp = datetime.strptime(stamp,fmt).strftime('%Y-%m-%d' if '%d' in fmt else '%Y-%m')
+                    break
+                except ValueError:
+                    pass
+            else:
+                return False
+    return int(stamp) > today.year if len(stamp)==4 else stamp > shift_month(today,3).isoformat()[:len(stamp)]
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Monoreader books and journal issue tracker')
     parser.add_argument('--dry-run', action='store_true', help='Fetch without connecting to Turso')
     parser.add_argument('--journals-only', action='store_true')
-    parser.add_argument('--publisher', action='append', default=[], choices=['MIT Press', 'Duke University Press', '東京大学出版会', 'Verso Books', 'Urbanomic', '青土社', 'Polity'], help='Only selected publishers; repeatable')
+    parser.add_argument('--publisher', action='append', default=[], choices=['MIT Press', 'Duke University Press', '東京大学出版会', 'Verso Books', 'Urbanomic', '青土社', 'Polity', *NEW_PRESSES], help='Only selected publishers; repeatable')
     parser.add_argument('--journal', action='append', default=[], help='ISSN or exact name; repeatable')
     parser.add_argument('--since', default=f'{datetime.now(timezone.utc).year - 3}-01-01')
     parser.add_argument('--issues', type=int, default=3)
@@ -842,6 +1265,7 @@ def main(argv=None):
             ('東京大学出版会', crawl_utp), ('Verso Books', crawl_verso),
             ('Urbanomic', crawl_urbanomic_forthcoming), ('青土社', crawl_seidosha),
             ('Polity', crawl_polity),
+            *((n, None) for n in NEW_PRESSES),
         ])
     if args.publisher:
         sources = [(name, fetch) for name, fetch in sources if name in args.publisher]
@@ -859,15 +1283,30 @@ def main(argv=None):
                      'write_status': 'not_attempted', 'stage': 'fetch_parse'}
             retries_before = client.retries if client else 0
             try:
-                records = fetch()
+                today = datetime.now(HK).date()
+                if name in NEW_PRESSES:
+                    if client and not health:
+                        raise RuntimeError('Missing crawler_health columns for tracking the first successful import')
+                    start, end, initial = publication_window(client,name,today)
+                    entry.update(initial=initial, window_start=str(start), window_end=str(end))
+                    records = list(new_books(name,start,end))
+                    if not records and initial:
+                        raise RuntimeError('Empty initial import; retry on next run')
+                else:
+                    records = fetch()
+                    if not records and name != 'Urbanomic':
+                        raise RuntimeError('Source returned no records; inspect source/API availability')
+                    # Keep existing collection behavior, but defer dated books outside the horizon.
+                    records = [r for r in records if r.get('type')!='Book' or
+                               not beyond_horizon(r.get('publish_date',''),today)]
                 entry['fetched_count'] = len(records)
-                if not records and name != 'Urbanomic':
-                    raise RuntimeError('Source returned no records; inspect source/API availability')
+                if client and name in NEW_PRESSES:
+                    records = changed_books(client,name,records)
                 if not records:
-                    entry['message'] = 'No forthcoming books; book page structure validated'
+                    entry['message'] = 'No new or changed books in this publication window'
                 if client and records:
                     entry.update(stage='database_write', write_status='pending')
-                    save_to_db(records, client, columns)
+                    save_to_db(records, client, columns, discovery=name in NEW_PRESSES)
                     entry['write_status'] = 'success'
                 elif args.dry_run:
                     entry['write_status'] = 'dry_run'
@@ -882,7 +1321,14 @@ def main(argv=None):
                 print(f'::error title=Scholar crawler::{name}: {type(exc).__name__}', file=sys.stderr)
             if client and health:
                 try:
-                    update_health(client, name, entry['status'], entry.get('error', ''))
+                    message = entry.get('error', '')
+                    if name in NEW_PRESSES and entry['status'] != 'OK':
+                        # Preserve the pending initial import across failed retries.
+                        if 'initial' not in entry:
+                            raise RuntimeError('Checkpoint read failed; leave previous health row intact')
+                        if entry['initial']:
+                            message = '[initial] ' + message
+                    update_health(client, name, entry['status'], message)
                 except Exception as exc:
                     entry.update(status='ERROR', health_error=safe_error(f'{type(exc).__name__}: {exc}'))
                     print(safe_error(traceback.format_exc()), file=sys.stderr)

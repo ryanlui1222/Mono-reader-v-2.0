@@ -1,7 +1,15 @@
 import streamlit as st
 import pandas as pd
 import core_utils
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+def publication_label(row):
+    stamp = str(row.get('publish_date') or '')
+    today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    if row.get('type')=='Book' and len(stamp) in (7,10) and stamp[4]=='-' and stamp > today[:len(stamp)]:
+        return '即將出版 · ' + stamp
+    return stamp
+
 from views import ui_components 
 
 def reset_biblio_page(): 
@@ -39,7 +47,7 @@ def render_page():
             active_filter = "總覽 (依日期遞減)"
             
             if db_type == "Book":
-                active_filter = st.selectbox("選擇出版社：", ["總覽 (依日期遞減)", "手動加入", "MIT Press", "Duke University Press", "青土社", "Urbanomic", "東京大学出版会", "Verso Books", "Polity"], on_change=reset_biblio_page)
+                active_filter = st.selectbox("選擇出版社：", ["總覽 (依日期遞減)", "手動加入", "MIT Press", "Duke University Press", "青土社", "Urbanomic", "東京大学出版会", "Verso Books", "Polity", '京都大学学術出版会', '名古屋大学出版会', '以文社', 'University of Minnesota Press', 'Columbia University Press', 'University of California Press', 'University of Chicago Press', 'Harvard University Press', 'NYU Press', 'Zone Books'], on_change=reset_biblio_page)
             else:
                 st.subheader("選擇訂閱來源")
                 journal_options = [
@@ -163,7 +171,7 @@ def render_page():
                         col_info, col_btn = st.columns([8, 1])
                         with col_info:
                             st.markdown(f"### [{row.get('title', '未命名')}]({row.get('link', '#')})")
-                            meta_info = f"👤 **{row.get('author', '未知')}** | 🏛️ {row.get('publisher_journal', '')} {row.get('issue_volume', '')} | 📅 {row.get('publish_date', '')} | 🏷️ `{row.get('identifier', '')}`"
+                            meta_info = f"👤 **{row.get('author', '未知')}** | 🏛️ {row.get('publisher_journal', '')} {row.get('issue_volume', '')} | 📅 {publication_label(row)} | 🏷️ `{row.get('identifier', '')}`"
                             st.caption(meta_info)
                             st.markdown(f"**等級：** {row.get('importance', '未標記')}")
                             if row.get('notes'): st.info(row.get('notes'))
@@ -231,7 +239,7 @@ def render_page():
                                     else: st.info("無封面圖影")
                                 with col_info:
                                     st.markdown(f"### [{row.get('title', '未命名')}]({row.get('link', '#')})")
-                                    st.caption(f"👤 **Author:** {row.get('author')} | 🏛️ **Publisher:** {row.get('publisher_journal')} | 📅 **Date:** {row.get('publish_date')}")
+                                    st.caption(f"👤 **Author:** {row.get('author')} | 🏛️ **Publisher:** {row.get('publisher_journal')} | 📅 **Date:** {publication_label(row)}")
                                     st.write(row.get('abstract', ''))
                                 with col_btn: ui_components.render_smart_popover(row, table_name="academic_pubs")
                             else:
@@ -239,7 +247,7 @@ def render_page():
                                 with col_info:
                                     st.markdown(f"### [{row.get('title', '未命名論文')}]({row.get('link', '#')})")
                                     issue_text = f" | 🏷️ **Issue:** {row.get('issue_volume')}" if row.get('issue_volume') else ""
-                                    st.caption(f"👤 **Author:** {row.get('author')} | 📄 **Journal:** {row.get('publisher_journal')}{issue_text} | 📅 **Date:** {row.get('publish_date')}")
+                                    st.caption(f"👤 **Author:** {row.get('author')} | 📄 **Journal:** {row.get('publisher_journal')}{issue_text} | 📅 **Date:** {publication_label(row)}")
                                     st.write(row.get('abstract', ''))
                                 with col_btn: ui_components.render_smart_popover(row, table_name="academic_pubs")
                         st.divider()
