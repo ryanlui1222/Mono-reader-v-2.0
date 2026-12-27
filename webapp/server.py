@@ -109,7 +109,7 @@ def require_login(request):
 async def headers(request, call_next):
     response = await call_next(request)
     response.headers['Cache-Control'] = 'no-store'
-    response.headers['X-Monoreader-Version'] = '1.05'
+    response.headers['X-Monoreader-Version'] = '1.06'
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     # Native HTML form POSTs can send Origin: null under no-referrer.
@@ -124,7 +124,7 @@ LOGIN = '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name=
 
 @app.get('/health')
 def health():
-    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': '1.05'}
+    return {'status': 'running', 'mode': 'write-enabled' if writes_enabled() else 'read-only', 'version': '1.06'}
 
 
 @app.get('/login', response_class=HTMLResponse)
@@ -465,6 +465,93 @@ def issue_expr():
      WHEN trim(published) GLOB '[0-9][0-9][0-9][0-9]' THEN 'year:' || trim(published)
      ELSE 'unknown:' END"""
 
+# Issue-level reading is independent of per-article bookmarks. Store a snapshot
+# in a private namespace that no normal resource list or editor accepts.
+ISSUE_MODULE = 'biblio_issue_read'
+
+def issue_prefix(source):
+    return 'urn:monoreader:issue:v1:' + hashlib.sha256(source.encode()).hexdigest() + ':'
+
+def issue_uri(source, key):
+    return issue_prefix(source) + hashlib.sha256(key.encode()).hexdigest()
+
+async def issue_storage_available():
+    return {'module','title','url','added_date','comment'} <= set((await schema()).get('custom_resources', {}))
+
+async def issue_groups(sql, source, only_key=None):
+    # Encode each identity before concatenation, so punctuation in DOIs is safe.
+    key = issue_expr()
+    member = "COALESCE(NULLIF(lower(trim(identifier)),''),id)"
+    stmt = f"""SELECT {key} AS key, count(*) AS total, MAX({date_expr('published')}) AS newest,
+        group_concat(hex({member})) AS members FROM ({sql})
+        WHERE type='journal' AND {source_expr()}=?"""
+    args = [source]
+    if only_key is not None:
+        stmt += f" AND {key}=?"
+        args.append(only_key)
+    _, rows = await query(stmt + f' GROUP BY {key}', args)
+    for row in rows:
+        row['members'] = sorted({hashlib.sha256(v.encode()).hexdigest()[:32]
+                                 for v in row['members'].split(',')})
+        row['snapshot'] = hashlib.sha256(','.join(row['members']).encode()).hexdigest()
+    return rows
+
+async def attach_issue_reads(rows, source):
+    supported = await issue_storage_available()
+    marks = {}
+    if supported and rows:
+        _, found = await query('SELECT url, added_date, comment FROM custom_resources WHERE module=? AND url GLOB ?',
+                               [ISSUE_MODULE, issue_prefix(source)+'*'])
+        marks = {r['url']:r for r in found}
+    for row in rows:
+        members = row.pop('members')
+        mark = marks.get(issue_uri(source, row['key']))
+        row.update(read_at=mark['added_date'] if mark else None, new_count=0, can_mark=supported)
+        if mark:
+            try:
+                saved = json.loads(mark['comment'])['members']
+                if isinstance(saved, list):
+                    row['new_count'] = len(set(members).difference(saved))
+            except (ValueError, KeyError, TypeError):
+                pass  # Keep the date even if a manually edited snapshot can't be compared.
+
+@app.post('/api/issue-read')
+async def mark_issue_read(request: Request):
+    write_auth(request)
+    data = await body_json(request)
+    source, key, read = data.get('source'), data.get('key'), data.get('read')
+    previous = data.get('read_at')
+    if (not all(isinstance(x,str) and 0 < len(x) <= 500 for x in (source,key))
+            or not isinstance(read,bool) or (previous is not None and not isinstance(previous,str))):
+        raise HTTPException(400,'期刊或期號格式有誤。')
+    if not await issue_storage_available():
+        raise HTTPException(409,'無法使用整期已閱，請核對 custom_resources。')
+    groups = await issue_groups(await module_sql('bib'), source, key)
+    if not groups:
+        raise HTTPException(404,'此期號不存在，請重新整理。')
+    group = groups[0]
+    if read and group['snapshot'] != data.get('snapshot'):
+        raise HTTPException(409,'本期文章清單有變動，請更新後再標記。')
+    uri = issue_uri(source, key)
+    now = datetime.now(timezone.utc).isoformat()
+    comment = json.dumps({'members':group['members']}, separators=(',',':'))
+    # Optimistic concurrency: an old browser tab cannot erase a newer mark.
+    if read and previous is None:
+        _, changed = await write_query('INSERT INTO "custom_resources" (module,title,url,added_date,comment) '
+            'VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING added_date',
+            [ISSUE_MODULE,source+' · '+key.split(':',1)[-1],uri,now,comment])
+    elif read:
+        _, changed = await write_query('UPDATE "custom_resources" SET added_date=?,comment=? '
+            'WHERE module=? AND url=? AND added_date=? RETURNING added_date',
+            [now,comment,ISSUE_MODULE,uri,previous])
+    else:
+        _, changed = await write_query('DELETE FROM "custom_resources" WHERE module=? AND url=? AND added_date=? RETURNING added_date',
+            [ISSUE_MODULE,uri,previous])
+    if not changed:
+        raise HTTPException(409,'此期已閱狀態有變動，請重新整理。')
+    return {'read_at':now if read else None, 'new_count':0}
+
+
 @app.get('/api/explore')
 async def explore(request: Request, source: str='', q: str=''):
     require_login(request)
@@ -477,8 +564,8 @@ async def explore(request: Request, source: str='', q: str=''):
         other=[r for r in rows if r['type']=='book' and r['name'] not in PUBLISHERS and q.strip().casefold() in r['name'].casefold()]
         journals=[r for r in rows if r['type']=='journal' and q.strip().casefold() in r['name'].casefold()]
         return {'publishers':publishers,'other_publishers':other,'journal_folders':journals,'items':[]}
-    key=issue_expr()
-    _,rows=await query(f"SELECT {key} AS key,count(*) AS total,MAX({date_expr('published')}) AS newest FROM ({sql}) WHERE type='journal' AND {src}=? GROUP BY {key}",[source])
+    rows = await issue_groups(sql, source)
+    await attach_issue_reads(rows, source)
     for row in rows:
         prefix,value=row['key'].split(':',1)
         row['label']={'issue':value,'month':'出版年月 '+value,'year':'出版年份 '+value,'unknown':'未標明期號／日期'}[prefix]
@@ -570,7 +657,7 @@ async def browse(request: Request, module: str='mono', tab: str='全部來源總
     return {'items':items,'total':total,'page':page,'page_size':size,
             'sources':[r['value'] for r in fs],'issues':[r['value'] for r in fi],
             'journals':journals,'grouped_source':grouped,'selected_issue':selected_issue,
-            'checked_at':int(time.time()),'version':'1.05','read_supported':'read_at' in (await schema()).get('articles',{})}
+            'checked_at':int(time.time()),'version':'1.06','read_supported':'read_at' in (await schema()).get('articles',{})}
 
 
 async def attach_sheet_metadata(module, items):
@@ -923,6 +1010,8 @@ async def crawler_health(request: Request):
     _, tables=await query("SELECT name FROM sqlite_master WHERE type='table' AND name='crawler_health'")
     if not tables: return {'available':False,'items':[],'alerts':0}
     _, rows=await query('SELECT source_name,status,last_check,error_msg FROM crawler_health ORDER BY source_name')
+    retired = {'bie別的','biede','heterotopias','heterotopias (studies)','in media res'}
+    rows = [r for r in rows if str(r.get('source_name') or '').strip().casefold() not in retired]
     alerts=0
     for row in rows:
         try:
