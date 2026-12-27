@@ -56,7 +56,9 @@ def render_page():
                     "📁 boundary 2", "📁 MCLC (Modern Chinese Literature and Culture)", 
                     "📁 ISLE: Interdisciplinary Studies in Literature and Environment", 
                     "📁 Journal of World Literature (JWL)", "📁 Comparative Literature Studies (CLS)",
-                    "📁 Chinese literature and thought today"
+                    "📁 Chinese literature and thought today",
+                    "📁 Grey Room", "📁 Political Geography", "📁 Public Culture",
+                    "📁 Representations", "📁 Social Text", "📁 Cultural Anthropology"
                 ]
                 selected_main = st.selectbox("請選擇板塊：", journal_options, on_change=reset_biblio_page)
                 

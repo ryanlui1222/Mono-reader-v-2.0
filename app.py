@@ -49,6 +49,10 @@ with st.sidebar:
         error_list = []
         
         for row in health_data:
+            if str(row.get("source_name") or "").strip().casefold() in {
+                "bie別的", "biede", "heterotopias", "heterotopias (studies)", "in media res"
+            }:
+                continue  # Historical entries only. Keep their articles and health rows.
             status = row.get('status', 'OK')
             
             # 🌟 只在爬蟲處於異常狀態 (EMPTY 或 ERROR) 時才進行時間衰退判定

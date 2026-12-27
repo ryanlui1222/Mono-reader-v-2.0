@@ -389,6 +389,16 @@ def crawl_seidosha():
 
 # Journal watchlist: 30 requested journals plus 3 existing subscriptions.
 # Electronic ISSNs are intentional: some print endpoints only contain archives.
+# Each journal has its own durable completion status in crawler_health.
+BACKFILL_JOURNALS = {
+    "Grey Room": "1536-0105",
+    "Political Geography": "0962-6298",
+    "Public Culture": "1527-8018",
+    "Representations": "1533-855X",
+    "Social Text": "1527-1951",
+    "Cultural Anthropology": "1548-1360",
+}
+
 JOURNALS = [
     ('1520-9857', 'MCLC (Modern Chinese Literature and Culture)'),
     ('2578-3491', 'PRISM: Theory and Modern Chinese Literature'),
@@ -423,6 +433,7 @@ JOURNALS = [
     ('0190-3659', 'boundary 2'),
     ('2405-6472', 'Journal of World Literature (JWL)'),
     ('0010-4132', 'Comparative Literature Studies (CLS)'),
+    *((issn, name) for name, issn in BACKFILL_JOURNALS.items()),
 ]
 
 import argparse
@@ -557,6 +568,44 @@ def fetch_journal_from_crossref(issn, journal_name, since=None, issues=3,
     return records
 
 
+def initial_journal_import(client, name):
+    if client is None:  # A preview cannot advance the checkpoint.
+        return True
+    rows = client.execute("SELECT status,error_msg FROM crawler_health WHERE source_name=?", [name]).rows
+    if not rows:
+        return True
+    status, message = rows[0]
+    return status != "OK" and not str(message or "").startswith("[2025-26 done] ")
+
+
+def tracked_journal(name, initial, today, args):
+    # Fetch all pages once. Use the issue publication date, not the DOI deposit date.
+    # Don't let future volumes displace the latest published ones.
+    since = "2025-01-01" if initial else max(args.since, "2025-01-01", shift_month(today, -12).isoformat())
+    items = collect_crossref(BACKFILL_JOURNALS[name], since, args.max_pages)
+    history, current = {}, []
+    years = set()
+    for item in items:
+        parts = date_parts(item)
+        if not parts:
+            continue
+        if initial and parts[0] in (2025, 2026) and issue_key(item):
+            rec = journal_record(item, name)
+            history[rec['identifier']] = rec
+            years.add(parts[0])
+        if parts[0] >= 2025 and parts <= (today.year, today.month, today.day):
+            current.append(item)
+    if initial and years != {2025, 2026}:
+        raise RuntimeError("Missing 2025 or 2026 issue data; will retry this journal")
+    recent, labels = select_journal_records(current, name, args.issues, not args.no_online_first)
+    if not recent and not history:
+        raise RuntimeError("Crossref returned no usable journal records")
+    history.update((r['identifier'], r) for r in recent)
+    print(f"  {name}: " + ("2025–2026 backfill + " if initial else "") +
+          "latest issues " + " / ".join(labels))
+    return sorted(history.values(), key=lambda r: (r['publish_date'], r['identifier']), reverse=True)
+
+
 def parse_flsc_toc(html, base_url):
     soup = BeautifulSoup(html, 'html.parser')
     articles = []
@@ -678,6 +727,10 @@ def save_to_db(items, client=None, columns=None, discovery=False):
     try:
         columns = columns or check_schema(client)[0]
         manual_guard = ' WHERE COALESCE(academic_pubs.is_manual, 0) = 0' if 'is_manual' in columns else ''
+        if items and items[0].get('publisher_journal') in BACKFILL_JOURNALS and items[0].get('type') == 'Journal':
+            manual_guard = (manual_guard or ' WHERE 1=1') + """
+              AND academic_pubs.type='Journal'
+              AND academic_pubs.publisher_journal=excluded.publisher_journal"""
         if discovery:
             # Protect personal records and other publishers, even on ISBN collision.
             manual_guard = (manual_guard or ' WHERE 1=1') + """
@@ -707,7 +760,7 @@ def save_to_db(items, client=None, columns=None, discovery=False):
                       'issue_volume','identifier','publish_date','abstract','link','image')]
             statements.append((sql, values + [item.get('category') or '未分類']))
         if statements:
-            size = 40 if discovery else len(statements)
+            size = 40 if discovery or items[0].get("publisher_journal") in BACKFILL_JOURNALS else len(statements)
             for start in range(0,len(statements),size):
                 client.batch(statements[start:start+size])
     finally:
@@ -1272,7 +1325,9 @@ def main(argv=None):
     for issn, name in ([] if args.publisher else JOURNALS):
         if args.journal and issn not in args.journal and name not in args.journal:
             continue
-        if name == 'Frontiers of Literary Studies in China':
+        if name in BACKFILL_JOURNALS:
+            sources.append((name, None))
+        elif name == 'Frontiers of Literary Studies in China':
             sources.append((name, lambda: fetch_flsc_current(args.issues)))
         else:
             sources.append((name, lambda issn=issn, name=name: fetch_journal_from_crossref(
@@ -1284,7 +1339,12 @@ def main(argv=None):
             retries_before = client.retries if client else 0
             try:
                 today = datetime.now(HK).date()
-                if name in NEW_PRESSES:
+                if name in BACKFILL_JOURNALS:
+                    if client and not health:
+                        raise RuntimeError("Missing crawler_health columns for journal import tracking")
+                    entry["initial"] = initial_journal_import(client, name)
+                    records = tracked_journal(name, entry["initial"], today, args)
+                elif name in NEW_PRESSES:
                     if client and not health:
                         raise RuntimeError('Missing crawler_health columns for tracking the first successful import')
                     start, end, initial = publication_window(client,name,today)
@@ -1322,6 +1382,11 @@ def main(argv=None):
             if client and health:
                 try:
                     message = entry.get('error', '')
+                    if name in BACKFILL_JOURNALS and entry["status"] != "OK":
+                        if "initial" not in entry:
+                            raise RuntimeError("Checkpoint read failed; leave previous health row intact")
+                        if not entry["initial"]:
+                            message = "[2025-26 done] " + message
                     if name in NEW_PRESSES and entry['status'] != 'OK':
                         # Preserve the pending initial import across failed retries.
                         if 'initial' not in entry:

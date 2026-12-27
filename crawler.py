@@ -562,38 +562,6 @@ def fetch_sabukaru():
     except Exception as e: print(f"Sabukaru 錯誤: {e}")
     return articles
 
-def fetch_biede():
-    articles = []
-    try:
-        soup = get_soup("https://www.biede.com/")
-        if not soup: return articles
-        seen = set()
-        for a in soup.find_all('a', href=True):
-            href = a['href']
-            full_url = urllib.parse.urljoin("https://www.biede.com/", href)
-            if ('/article/' in href or '/post/' in href) and full_url not in seen:
-                seen.add(full_url)
-                title = a.get_text(strip=True)
-                if len(title) < 5:
-                    h_tag = a.find(['h2', 'h3', 'h4', 'p'])
-                    title = h_tag.get_text(strip=True) if h_tag else title
-                if len(title) < 5: continue
-                art_soup = get_soup(full_url)
-                author = ""
-                text = "（請點擊標題閱讀原文紀實）"
-                img_url = None
-                if art_soup:
-                    og_img = art_soup.find('meta', property='og:image')
-                    img_url = og_img['content'] if og_img else None
-                    author_meta = art_soup.find('meta', attrs={'name': 'author'}) or art_soup.find('div', class_=re.compile(r'author'))
-                    author = author_meta.get_text(strip=True) if author_meta and not author_meta.get('content') else (author_meta['content'] if author_meta else "")
-                    paragraphs = [p.get_text(strip=True) for p in art_soup.find_all('p') if len(p.get_text(strip=True)) > 40]
-                    if paragraphs: text = " ".join(paragraphs[:3])
-                articles.append({"Source": "BIE別的", "Title": title, "Link": full_url, "Published": "最新", "Summary": format_summary(text, author), "Image": img_url})
-                if len(articles) >= 10: break
-    except Exception as e: print(f"BIE別的 錯誤: {e}")
-    return articles
-
 def fetch_tripleampersand():
     articles = []
     try:
@@ -736,7 +704,7 @@ def fetch_larb():
 # ==========================================
 # 主程式排程
 # ==========================================
-# Cultural sources: official feeds, latest issue only, homepage-only IMR.
+# Cultural sources: official feeds, latest issue only.
 class SourceArticles(list):
     """A successfully parsed, possibly empty source with optional warnings."""
     def __init__(self, items=(), warning=''):
@@ -958,7 +926,43 @@ def enrich_bullet_item(item, html):
     return item
 
 def fetch_cha():
-    return cultural_enrich(cultural_feed("https://chajournal.com/feed/", "Cha"))
+    """Keep the feed first, but don't require access to individual HTML pages."""
+    try:
+        feed = cultural_feed("https://chajournal.com/feed/", "Cha")
+        if not feed:
+            raise ValueError("empty feed")
+        # The RSS data remains usable even if the detail pages block enrichment.
+        enriched = cultural_enrich(feed)
+        if enriched.warning:
+            print("Cha RSS:", enriched.warning)
+        return SourceArticles(enriched)
+    except Exception as exc:
+        print(f"Cha RSS unavailable ({exc}), trying WordPress.com")
+    endpoint = "https://public-api.wordpress.com/rest/v1.1/sites/chajournal.com/posts/?number=20"
+    posts = cultural_get(endpoint).json().get("posts") or []
+    items, seen = [], set()
+    for post in posts:
+        link = (post.get("URL") or "").strip()
+        url = urlsplit(link)
+        if (post.get("status") != "publish" or post.get("type", "post") != "post"
+                or link in seen or url.scheme not in ("http","https")
+                or url.hostname not in ("chajournal.com","www.chajournal.com","chajournal.blog")):
+            continue
+        title = BeautifulSoup(post.get("title") or "", "html.parser").get_text(" ", strip=True)
+        if not title:
+            continue
+        seen.add(link)
+        summary = BeautifulSoup(post.get("excerpt") or post.get("content") or "", "html.parser")
+        image = post.get("featured_image") or (post.get("post_thumbnail") or {}).get("URL") or ""
+        if not image and summary.img:
+            image = summary.img.get("src", "")
+        author = (post.get("author") or {}).get("name") or ""
+        items.append({"Source":"Cha", "Title":title, "Link":link, "Published":post.get("date") or "",
+                      "Summary":format_summary(summary.get_text(" ", strip=True), author if len(author)>1 else ""),
+                      "Image":image if image.startswith(("https://","http://")) else ""})
+    if not items:
+        raise ValueError("Cha: RSS 與 WordPress API 均未取得可辨識文章")
+    return SourceArticles(items)
 
 
 def fetch_bulletpoints():
@@ -1090,24 +1094,6 @@ def fetch_frieze():
     return SourceArticles(items)
 
 
-def fetch_imr():
-    base = 'https://mediacommons.org'
-    soup = cultural_soup(base + '/imr/')
-    items, seen = [], set()
-    # Include featured theme pages themselves, without recursively crawling their articles.
-    for a in soup.select('h1 a[href], h2 a[href], h3 a[href]'):
-        link = urllib.parse.urljoin(base, a['href'])
-        if not urllib.parse.urlparse(link).path.startswith('/imr/content/') or link in seen:
-            continue
-        seen.add(link)
-        card = a.find_parent('article') or a.parent.parent
-        items.append(cultural_card(card, link, 'In Media Res', a.get_text(' ', strip=True)))
-    if not items:
-        raise ValueError('In Media Res: 首頁未找到內容連結')
-    return cultural_enrich(items)
-
-
-
 def fetch_macc():
     return cultural_feed('https://macc.bunka.go.jp/feed/', 'MACC')
 
@@ -1138,31 +1124,6 @@ def parse_hbh_latest(soup):
 
 def fetch_hbh():
     return cultural_enrich(parse_hbh_latest(cultural_soup('https://hbh.center/')))
-
-
-def parse_heterotopias_studies(soup):
-    items=[];seen=set()
-    for card in soup.select('article'):
-        a=card.select_one('h2 a[href],h3 a[href],.entry-title a[href]')
-        if not a:continue
-        link=urllib.parse.urljoin('https://heterotopiaszine.com/',a['href'])
-        u=urllib.parse.urlsplit(link)
-        if u.hostname not in ('heterotopiaszine.com','www.heterotopiaszine.com') or u.scheme not in ('http','https') or '/category/' in u.path or link in seen:continue
-        # Only cards within the Studies archive; never follow pagination or magazine links.
-        seen.add(link);items.append(cultural_card(card,link,'Heterotopias',a.get_text(' ',strip=True)))
-    if not items:raise ValueError('Heterotopias: Studies 頁面沒有可辨識文章')
-    return items
-
-
-def fetch_heterotopias():
-    try:
-        return cultural_feed('https://heterotopiaszine.com/category/studies/feed/', 'Heterotopias')
-    except Exception as feed_error:
-        try:
-            items=parse_heterotopias_studies(cultural_soup('https://heterotopiaszine.com/category/studies/'))
-        except Exception as page_error:
-            raise RuntimeError(f'Heterotopias Studies RSS 與頁面均無法讀取: {feed_error}; {page_error}') from page_error
-        return cultural_enrich(items)
 
 
 def main():
@@ -1207,12 +1168,10 @@ def main():
             (fetch_macc, "MACC"),
             (fetch_solrad, "SOLRAD"),
             (fetch_hbh, "生環境構築史"),
-            (fetch_heterotopias, "Heterotopias"),
             (fetch_publicbooks, "Public Books"),
             (fetch_noema, "Noema"),
             (fetch_metode, "Metode"),
             (fetch_frieze, "FRIEZE"),
-            (fetch_imr, "In Media Res"),
             (fetch_webgenron, "webゲンロン"),
             (fetch_eflux, "e-flux Journal"),
             (fetch_funambulist, "The Funambulist"),
@@ -1224,7 +1183,6 @@ def main():
             (fetch_cinra, "CINRA"),
             (fetch_jiemian, "界面文化"),
             (fetch_sabukaru, "Sabukaru"),
-            (fetch_biede, "BIE別的"),
             (fetch_tripleampersand, "TripleAmpersand"),
             (fetch_chuapp, "触乐"),
             (fetch_larb, "LARB"),
